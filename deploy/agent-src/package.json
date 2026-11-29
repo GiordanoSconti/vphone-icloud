@@ -1,0 +1,15 @@
+{
+  "name": "anisette-remote-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AnisetteRemote AuthKit hooks as a Frida agent (ObjC bridge, Frida 17)",
+  "scripts": {
+    "build": "frida-compile agent.js -o ../_agent.js"
+  },
+  "devDependencies": {
+    "frida-compile": "^19.1.0"
+  },
+  "dependencies": {
+    "frida-objc-bridge": "^8.0.6"
+  }
+}

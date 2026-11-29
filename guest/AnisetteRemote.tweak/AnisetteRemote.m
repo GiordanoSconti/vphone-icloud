@@ -1,0 +1,1080 @@
+/*
+ * AnisetteRemote — AuthKit / akd hooks for vphone guest.
+ *
+ * Replaces local ADI/Anisette + AKDevice identity with a coherent mint from
+ * the host Anisette bridge (real jailbroken iPhone via AnisetteMiddleware).
+ *
+ * Heavy work (HTTP) only runs when getprogname() looks like akd / accountsd /
+ * Preferences; other AuthKit clients get cached identity only.
+ */
+
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#define LOG_PATH "/var/mobile/Library/Caches/anisette_remote.log"
+#define CONFIG_PATH "/Library/Preferences/com.vphone.anisette-remote.plist"
+#define CONFIG_PATH_FALLBACK "/var/mobile/Library/Caches/com.vphone.anisette-remote.plist"
+#define DEFAULT_BRIDGE_URL "http://127.0.0.1:6972"
+#define SNAPSHOT_TTL_SEC 45.0
+
+#pragma mark - Logging
+
+static void ar_log(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    FILE *fp = fopen(LOG_PATH, "a");
+    if (fp) {
+        NSString *ts = [NSDate date].description;
+        fprintf(fp, "[%s][pid=%d][%s] %s\n",
+                ts.UTF8String ?: "?",
+                getpid(),
+                getprogname() ?: "?",
+                line.UTF8String ?: "?");
+        fclose(fp);
+    }
+}
+
+#pragma mark - Snapshot cache
+
+@interface ARSnapshot : NSObject
+@property (nonatomic, copy) NSString *md;
+@property (nonatomic, copy) NSString *mdM;
+@property (nonatomic, copy) NSString *mdLu;
+@property (nonatomic, copy) NSString *mdRinfo;
+@property (nonatomic, copy) NSString *clientInfo;
+@property (nonatomic, copy) NSString *deviceId;
+@property (nonatomic, copy) NSString *clientTime;
+@property (nonatomic, copy) NSString *serialNumber;
+@property (nonatomic, copy) NSString *localUserUUID;
+@property (nonatomic, strong) NSDate *fetchedAt;
+@end
+
+@implementation ARSnapshot
+@end
+
+static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static ARSnapshot *gSnapshot = nil;
+static NSString *gBridgeURL = nil;
+static NSString *gBearer = nil;
+
+static NSDictionary *ARConfigDict(void) {
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:@(CONFIG_PATH)];
+    if (!cfg.count) {
+        cfg = [NSDictionary dictionaryWithContentsOfFile:@(CONFIG_PATH_FALLBACK)];
+    }
+    return cfg ?: @{};
+}
+
+static NSString *ARBridgeBaseURL(void) {
+    if (gBridgeURL) return gBridgeURL;
+    NSDictionary *cfg = ARConfigDict();
+    NSString *url = cfg[@"bridgeURL"];
+    if (url.length == 0) url = @(DEFAULT_BRIDGE_URL);
+    gBridgeURL = [url copy];
+    NSString *bearer = cfg[@"bearer"];
+    if (bearer.length) gBearer = [bearer copy];
+    return gBridgeURL;
+}
+
+// Prefer classic Absinthe/anisette over SEP strong-DI BAA on the VM guest.
+// Pref key disableStrongDeviceIdentity; default YES when absent.
+static BOOL ARDisableStrongDI(void) {
+    static BOOL loaded = NO;
+    static BOOL disable = YES;
+    if (!loaded) {
+        NSDictionary *cfg = ARConfigDict();
+        id v = cfg[@"disableStrongDeviceIdentity"];
+        if (v) disable = [v boolValue];
+        loaded = YES;
+    }
+    return disable;
+}
+
+static BOOL ARIsHeavyProcess(void) {
+    const char *name = getprogname() ?: "";
+    if (strstr(name, "akd")) return YES;
+    if (strstr(name, "accountsd")) return YES;
+    if (strstr(name, "Preferences")) return YES;
+    if (strstr(name, "AuthKit")) return YES;
+    return NO;
+}
+
+static ARSnapshot *ARParseMintJSON(NSData *data) {
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        ar_log(@"mint JSON parse fail: %@", err);
+        return nil;
+    }
+    NSDictionary *d = obj;
+    if (d[@"ok"] && [d[@"ok"] isEqual:@NO]) {
+        ar_log(@"mint error payload: %@", d[@"error"]);
+        return nil;
+    }
+    NSString *md = d[@"X-Apple-I-MD"];
+    NSString *mdM = d[@"X-Apple-I-MD-M"];
+    if (md.length == 0 || mdM.length == 0) {
+        ar_log(@"mint missing MD/MD-M keys: %@", d.allKeys);
+        return nil;
+    }
+    ARSnapshot *s = [ARSnapshot new];
+    s.md = md;
+    s.mdM = mdM;
+    s.mdLu = d[@"X-Apple-I-MD-LU"] ?: @"";
+    s.mdRinfo = d[@"X-Apple-I-MD-RINFO"] ?: @"17106176";
+    s.clientInfo = d[@"X-MMe-Client-Info"] ?: @"";
+    s.deviceId = d[@"X-Mme-Device-Id"] ?: @"";
+    s.clientTime = d[@"X-Apple-I-Client-Time"] ?: @"";
+    s.serialNumber = d[@"serialNumber"] ?: @"0";
+    s.localUserUUID = d[@"localUserUUID"];
+    s.fetchedAt = [NSDate date];
+    return s;
+}
+
+static ARSnapshot *ARFetchMint(BOOL forceFresh) {
+    NSString *base = ARBridgeBaseURL();
+    NSString *path = forceFresh ? @"/v1/get_headers?fresh=1" : @"/v1/get_headers";
+    NSURL *url = [NSURL URLWithString:[base stringByAppendingString:path]];
+    if (!url) {
+        ar_log(@"bad bridge URL: %@", base);
+        return nil;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 60;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    if (gBearer.length) {
+        [req setValue:[@"Bearer " stringByAppendingString:gBearer]
+    forHTTPHeaderField:@"Authorization"];
+    }
+
+    __block NSData *body = nil;
+    __block NSHTTPURLResponse *http = nil;
+    __block NSError *err = nil;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task =
+        [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *e) {
+                                            body = data;
+                                            http = (NSHTTPURLResponse *)resp;
+                                            err = e;
+                                            dispatch_semaphore_signal(sem);
+                                        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+    if (err || http.statusCode < 200 || http.statusCode >= 300 || body.length == 0) {
+        ar_log(@"mint HTTP fail status=%ld err=%@ body=%@",
+               (long)http.statusCode, err,
+               [[NSString alloc] initWithData:body ?: [NSData data] encoding:NSUTF8StringEncoding]);
+        return nil;
+    }
+    ARSnapshot *s = ARParseMintJSON(body);
+    if (s) {
+        ar_log(@"mint OK MD-M=%@… DeviceId=%@ ClientInfo=%@",
+               s.mdM.length > 12 ? [s.mdM substringToIndex:12] : s.mdM,
+               s.deviceId,
+               s.clientInfo.length > 48 ? [s.clientInfo substringToIndex:48] : s.clientInfo);
+    }
+    return s;
+}
+
+static ARSnapshot *ARCurrentSnapshot(BOOL preferFresh) {
+    pthread_mutex_lock(&gLock);
+    ARSnapshot *cached = gSnapshot;
+    BOOL expired = YES;
+    if (cached.fetchedAt) {
+        expired = ([[NSDate date] timeIntervalSinceDate:cached.fetchedAt] > SNAPSHOT_TTL_SEC);
+    }
+    BOOL needFetch = (cached == nil) || preferFresh || expired;
+    pthread_mutex_unlock(&gLock);
+
+    if (!needFetch) return cached;
+
+    if (!ARIsHeavyProcess() && cached != nil) {
+        return cached;
+    }
+
+    ARSnapshot *fresh = ARFetchMint(preferFresh || expired || cached == nil);
+    if (!fresh) return cached;
+
+    pthread_mutex_lock(&gLock);
+    gSnapshot = fresh;
+    pthread_mutex_unlock(&gLock);
+    return fresh;
+}
+
+#pragma mark - Apply helpers
+
+static void ARApplyAnisetteIvars(id anisetteData, ARSnapshot *s) {
+    if (!anisetteData || !s) return;
+    @try {
+        if (s.mdM.length) [anisetteData setValue:s.mdM forKey:@"machineID"];
+    } @catch (__unused NSException *e) {}
+    @try {
+        if (s.md.length) [anisetteData setValue:s.md forKey:@"oneTimePassword"];
+    } @catch (__unused NSException *e) {}
+    @try {
+        if (s.mdRinfo.length) {
+            [anisetteData setValue:@([s.mdRinfo longLongValue]) forKey:@"routingInfo"];
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+// Build AKAnisetteData purely from remote mint — VM has no usable local ADI.
+static id ARMakeAnisetteData(ARSnapshot *s) {
+    if (!s.mdM.length || !s.md.length) return nil;
+    Class cls = NSClassFromString(@"AKAnisetteData");
+    if (!cls) {
+        ar_log(@"AKAnisetteData class missing");
+        return nil;
+    }
+    id data = [[cls alloc] init];
+    if (!data) {
+        ar_log(@"AKAnisetteData alloc/init failed");
+        return nil;
+    }
+    ARApplyAnisetteIvars(data, s);
+    return data;
+}
+
+typedef void (^ARAnisetteCompletion)(id data, NSError *error);
+typedef void (^ARErrOnlyCompletion)(NSError *error);
+
+static NSDictionary *ARHeaderDictionary(ARSnapshot *s) {
+    if (!s) return @{};
+    NSMutableDictionary *h = [NSMutableDictionary dictionary];
+    if (s.md.length) h[@"X-Apple-I-MD"] = s.md;
+    if (s.mdM.length) h[@"X-Apple-I-MD-M"] = s.mdM;
+    if (s.mdLu.length) h[@"X-Apple-I-MD-LU"] = s.mdLu;
+    if (s.mdRinfo.length) h[@"X-Apple-I-MD-RINFO"] = s.mdRinfo;
+    if (s.clientInfo.length) h[@"X-MMe-Client-Info"] = s.clientInfo;
+    if (s.deviceId.length) h[@"X-Mme-Device-Id"] = s.deviceId;
+    if (s.clientTime.length) h[@"X-Apple-I-Client-Time"] = s.clientTime;
+    return h;
+}
+
+#pragma mark - IMP swizzle
+
+static NSMutableSet<NSString *> *ARSwizzledKeys(void) {
+    static NSMutableSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSMutableSet new]; });
+    return set;
+}
+
+static BOOL ARReplaceInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+    if ([ARSwizzledKeys() containsObject:key]) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        ar_log(@"method missing -[%@ %@]", NSStringFromClass(cls), NSStringFromSelector(sel));
+        return NO;
+    }
+    IMP prev = method_setImplementation(m, newImp);
+    if (outOrig) *outOrig = prev;
+    [ARSwizzledKeys() addObject:key];
+    ar_log(@"hooked -[%@ %@]", NSStringFromClass(cls), NSStringFromSelector(sel));
+    return YES;
+}
+
+static id (*orig_anisetteDataWithError)(id, SEL, NSError **) = NULL;
+static id (*orig_anisetteDataForURLRequestError)(id, SEL, id, NSError **) = NULL;
+static id (*orig_fetchAnisetteError)(id, SEL, BOOL, NSError **) = NULL;
+static id (*orig_fetchAnisetteErrorInternal)(id, SEL, BOOL, NSError **) = NULL;
+static void (*orig_anisetteDataWithCompletion)(id, SEL, id) = NULL;
+static void (*orig_anisetteDataForURLRequestCompletion)(id, SEL, id, id) = NULL;
+static void (*orig_fetchAnisetteCompletion)(id, SEL, BOOL, id) = NULL;
+static void (*orig_fetchAnisetteCompletionInternal)(id, SEL, BOOL, id) = NULL;
+static void (*orig_provisionWithCompletion)(id, SEL, id) = NULL;
+static NSString *(*orig_uniqueDeviceIdentifier)(id, SEL) = NULL;
+static NSString *(*orig_serverFriendlyDescription)(id, SEL) = NULL;
+static NSString *(*orig_localUserUUID)(id, SEL) = NULL;
+static NSString *(*orig_serialNumber)(id, SEL) = NULL;
+static void (*orig_ak_addAnisetteHeaders)(id, SEL) = NULL;
+static void (*orig_ak_addClientInfoHeader)(id, SEL) = NULL;
+static void (*orig_ak_addDeviceUDIDHeader)(id, SEL) = NULL;
+static void (*orig_ak_addLocalUserUUIDHashHeader)(id, SEL) = NULL;
+static void (*orig_ak_addDeviceModel)(id, SEL) = NULL;
+static void (*orig_ak_addDeviceSerialNumberHeader)(id, SEL) = NULL;
+static void (*orig_aa_addClientInfoHeaders)(id, SEL) = NULL;
+
+// AuthKit BAA / Absinthe (separate from middleware IDS NAC validation-data).
+static void (*orig_signingHeadersForRequest)(id, SEL, id, id) = NULL;
+static void (*orig_absintheSignatureForData)(id, SEL, id, id) = NULL;
+static void (*orig_signCtrlAttestation)(id, SEL, id, id) = NULL;
+static void (*orig_attestReqCompletion)(id, SEL, id, id) = NULL;
+static void (*orig_attestReqDataCompletion)(id, SEL, id, id) = NULL;
+static id (*orig_attestReqDataError)(id, SEL, id, NSError **) = NULL;
+static void (*orig_attestPeerCompletion)(id, SEL, id, id) = NULL;
+static void (*orig_fetchSignedDeviceInfo)(id, SEL, id) = NULL;
+static void (*orig_svcAttestDevice)(id, SEL, id, id, id) = NULL;
+static void (*orig_svcAttestReqData)(id, SEL, id, id) = NULL;
+static void (*orig_svcAbsintheSig)(id, SEL, id, id) = NULL;
+static void (*orig_svcFetchSignedDI)(id, SEL, id) = NULL;
+static void (*orig_baaUpdateFromAnisette)(id, SEL, id) = NULL;
+static void (*orig_baaAddAnisetteHeaders)(id, SEL, id) = NULL;
+static id (*orig_baaAllHeaders)(id, SEL) = NULL;
+static id (*orig_baaAllHeadersOpts)(id, SEL, id) = NULL;
+static BOOL (*orig_isStrongDeviceIdentitySupported)(id, SEL) = NULL;
+static void (*orig_shouldExcludeBAA)(id, SEL, id, id, id) = NULL;
+static void (*orig_baaV1Headers)(id, SEL, id, id, id) = NULL;
+static void (*orig_createBAASignature)(id, SEL, id, id) = NULL;
+static void (*orig_ak_addAttestationDataHeaders)(id, SEL) = NULL;
+
+static NSString *ARDescribeObj(id obj) {
+    if (!obj) return @"nil";
+    @try {
+        if ([obj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *d = obj;
+            NSMutableArray *keys = [NSMutableArray array];
+            for (id k in d) {
+                id v = d[k];
+                NSUInteger len = 0;
+                if ([v isKindOfClass:[NSString class]]) len = [(NSString *)v length];
+                else if ([v isKindOfClass:[NSData class]]) len = [(NSData *)v length];
+                [keys addObject:[NSString stringWithFormat:@"%@(%lu)", k, (unsigned long)len]];
+            }
+            return [keys componentsJoinedByString:@","];
+        }
+        if ([obj isKindOfClass:[NSError class]]) {
+            NSError *e = obj;
+            return [NSString stringWithFormat:@"err domain=%@ code=%ld %@",
+                    e.domain, (long)e.code, e.localizedDescription ?: @""];
+        }
+        return NSStringFromClass([obj class]);
+    } @catch (__unused NSException *ex) {
+        return @"?";
+    }
+}
+
+static void AROverlayBAAAttestation(id baa, ARSnapshot *s, const char *tag) {
+    if (!baa || !s) return;
+    id anisette = ARMakeAnisetteData(s);
+    if (anisette) {
+        @try {
+            if ([baa respondsToSelector:NSSelectorFromString(@"updateFromAnisetteData:")]) {
+                [baa performSelector:NSSelectorFromString(@"updateFromAnisetteData:") withObject:anisette];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    @try {
+        if (s.deviceId.length && [baa respondsToSelector:@selector(setSecureDeviceId:)]) {
+            [baa setValue:s.deviceId forKey:@"secureDeviceId"];
+        }
+    } @catch (__unused NSException *e) {}
+    @try {
+        if (s.localUserUUID.length && [baa respondsToSelector:@selector(setLocalDeviceUserId:)]) {
+            [baa setValue:s.localUserUUID forKey:@"localDeviceUserId"];
+        }
+    } @catch (__unused NSException *e) {}
+    ar_log(@"%s: overlaid remote anisette into %@", tag, NSStringFromClass([baa class]));
+}
+
+static id ARRemoteOrOverlay(id local, ARSnapshot *s, const char *tag, NSError **error) {
+    ar_log(@"%s: invoked local=%@ snapshot=%d", tag, local ? @"yes" : @"nil", s != nil);
+    if (s.mdM.length) {
+        if (local) {
+            ARApplyAnisetteIvars(local, s);
+            if (error) *error = nil;
+            ar_log(@"%s: overlaid remote mint", tag);
+            return local;
+        }
+        id made = ARMakeAnisetteData(s);
+        if (made) {
+            if (error) *error = nil;
+            ar_log(@"%s: synthesized remote AKAnisetteData", tag);
+            return made;
+        }
+    }
+    return local;
+}
+
+static id hooked_anisetteDataWithError(id self, SEL _cmd, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    id data = orig_anisetteDataWithError ? orig_anisetteDataWithError(self, _cmd, error) : nil;
+    return ARRemoteOrOverlay(data, s, "anisetteDataWithError", error);
+}
+
+static id hooked_anisetteDataForURLRequestError(id self, SEL _cmd, id request, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    id data = orig_anisetteDataForURLRequestError
+                  ? orig_anisetteDataForURLRequestError(self, _cmd, request, error)
+                  : nil;
+    return ARRemoteOrOverlay(data, s, "anisetteDataForURLRequest:error", error);
+}
+
+static id hooked_fetchAnisetteError(id self, SEL _cmd, BOOL provision, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(provision);
+    if (s.mdM.length) {
+        id made = ARMakeAnisetteData(s);
+        if (made) {
+            if (error) *error = nil;
+            ar_log(@"fetchAnisetteDataAndProvisionIfNecessary:error: short-circuit remote");
+            return made;
+        }
+    }
+    id data = orig_fetchAnisetteError ? orig_fetchAnisetteError(self, _cmd, provision, error) : nil;
+    return ARRemoteOrOverlay(data, s, "fetchAnisette...:error", error);
+}
+
+static id hooked_fetchAnisetteErrorInternal(id self, SEL _cmd, BOOL provision, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(provision);
+    if (s.mdM.length) {
+        id made = ARMakeAnisetteData(s);
+        if (made) {
+            if (error) *error = nil;
+            ar_log(@"_fetchAnisetteDataAndProvisionIfNecessary:error: short-circuit remote");
+            return made;
+        }
+    }
+    id data = orig_fetchAnisetteErrorInternal
+                  ? orig_fetchAnisetteErrorInternal(self, _cmd, provision, error)
+                  : nil;
+    return ARRemoteOrOverlay(data, s, "_fetchAnisette...:error", error);
+}
+
+static void hooked_anisetteDataWithCompletion(id self, SEL _cmd, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"anisetteDataWithCompletion: invoked snapshot=%d", s != nil);
+    if (s.mdM.length && completion) {
+        id made = ARMakeAnisetteData(s);
+        ar_log(@"anisetteDataWithCompletion: short-circuit remote data=%@", made ? @"yes" : @"nil");
+        ((ARAnisetteCompletion)completion)(made, nil);
+        return;
+    }
+    if (orig_anisetteDataWithCompletion) orig_anisetteDataWithCompletion(self, _cmd, completion);
+}
+
+static void hooked_anisetteDataForURLRequestCompletion(id self, SEL _cmd, id request, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"anisetteDataForURLRequest:completion: invoked host=%@", [request URL].host);
+    if (s.mdM.length && completion) {
+        id made = ARMakeAnisetteData(s);
+        ((ARAnisetteCompletion)completion)(made, nil);
+        return;
+    }
+    if (orig_anisetteDataForURLRequestCompletion)
+        orig_anisetteDataForURLRequestCompletion(self, _cmd, request, completion);
+}
+
+static void hooked_fetchAnisetteCompletion(id self, SEL _cmd, BOOL provision, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(provision);
+    ar_log(@"fetchAnisetteDataAndProvisionIfNecessary:withCompletion: provision=%d", (int)provision);
+    if (s.mdM.length && completion) {
+        id made = ARMakeAnisetteData(s);
+        ((ARAnisetteCompletion)completion)(made, nil);
+        return;
+    }
+    if (orig_fetchAnisetteCompletion) orig_fetchAnisetteCompletion(self, _cmd, provision, completion);
+}
+
+static void hooked_fetchAnisetteCompletionInternal(id self, SEL _cmd, BOOL provision, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(provision);
+    ar_log(@"_fetchAnisetteDataAndProvisionIfNecessary:withCompletion: provision=%d", (int)provision);
+    if (s.mdM.length && completion) {
+        id made = ARMakeAnisetteData(s);
+        ((ARAnisetteCompletion)completion)(made, nil);
+        return;
+    }
+    if (orig_fetchAnisetteCompletionInternal)
+        orig_fetchAnisetteCompletionInternal(self, _cmd, provision, completion);
+}
+
+static void hooked_provisionWithCompletion(id self, SEL _cmd, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(YES);
+    if (s.mdM.length) {
+        ar_log(@"provisionWithCompletion: short-circuit (remote MD-M)");
+        if (completion) ((ARErrOnlyCompletion)completion)(nil);
+        return;
+    }
+    if (orig_provisionWithCompletion) orig_provisionWithCompletion(self, _cmd, completion);
+}
+
+static NSString *hooked_uniqueDeviceIdentifier(id self, SEL _cmd) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.deviceId.length) return s.deviceId;
+    return orig_uniqueDeviceIdentifier ? orig_uniqueDeviceIdentifier(self, _cmd) : nil;
+}
+
+static NSString *hooked_serverFriendlyDescription(id self, SEL _cmd) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.clientInfo.length) return s.clientInfo;
+    return orig_serverFriendlyDescription ? orig_serverFriendlyDescription(self, _cmd) : nil;
+}
+
+static NSString *hooked_localUserUUID(id self, SEL _cmd) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.localUserUUID.length) return s.localUserUUID;
+    return orig_localUserUUID ? orig_localUserUUID(self, _cmd) : nil;
+}
+
+static NSString *hooked_serialNumber(id self, SEL _cmd) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.serialNumber.length) return s.serialNumber;
+    return orig_serialNumber ? orig_serialNumber(self, _cmd) : nil;
+}
+
+static void ARForceRequestHeaders(id request, ARSnapshot *s, const char *tag) {
+    if (!s || !request) return;
+    NSDictionary *h = ARHeaderDictionary(s);
+    for (NSString *k in h) {
+        [request setValue:h[k] forHTTPHeaderField:k];
+    }
+    ar_log(@"%s: forced remote headers on %@", tag, [request URL].host);
+}
+
+static void hooked_ak_addAnisetteHeaders(id self, SEL _cmd) {
+    if (orig_ak_addAnisetteHeaders) orig_ak_addAnisetteHeaders(self, _cmd);
+    ARForceRequestHeaders(self, ARCurrentSnapshot(NO), "ak_addAnisetteHeaders");
+}
+
+static void hooked_ak_addClientInfoHeader(id self, SEL _cmd) {
+    if (orig_ak_addClientInfoHeader) orig_ak_addClientInfoHeader(self, _cmd);
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.clientInfo.length) [self setValue:s.clientInfo forHTTPHeaderField:@"X-MMe-Client-Info"];
+}
+
+static void hooked_ak_addDeviceUDIDHeader(id self, SEL _cmd) {
+    if (orig_ak_addDeviceUDIDHeader) orig_ak_addDeviceUDIDHeader(self, _cmd);
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.deviceId.length) [self setValue:s.deviceId forHTTPHeaderField:@"X-Mme-Device-Id"];
+}
+
+static void hooked_ak_addLocalUserUUIDHashHeader(id self, SEL _cmd) {
+    if (orig_ak_addLocalUserUUIDHashHeader) orig_ak_addLocalUserUUIDHashHeader(self, _cmd);
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.mdLu.length) [self setValue:s.mdLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+}
+
+static void hooked_ak_addDeviceModel(id self, SEL _cmd) {
+    if (orig_ak_addDeviceModel) orig_ak_addDeviceModel(self, _cmd);
+    // Keep model coherent with remote Client-Info when possible (iPhone10,5 …).
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.clientInfo.length) {
+        NSRange r1 = [s.clientInfo rangeOfString:@"<"];
+        NSRange r2 = [s.clientInfo rangeOfString:@">"];
+        if (r1.location != NSNotFound && r2.location > r1.location) {
+            NSString *model = [s.clientInfo substringWithRange:NSMakeRange(r1.location + 1, r2.location - r1.location - 1)];
+            if (model.length) {
+                [self setValue:model forHTTPHeaderField:@"X-Apple-I-Device-Model"];
+                [self setValue:model forHTTPHeaderField:@"X-Mme-Device-Model"];
+            }
+        }
+        [self setValue:s.clientInfo forHTTPHeaderField:@"X-MMe-Client-Info"];
+    }
+}
+
+static void hooked_ak_addDeviceSerialNumberHeader(id self, SEL _cmd) {
+    if (orig_ak_addDeviceSerialNumberHeader) orig_ak_addDeviceSerialNumberHeader(self, _cmd);
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.serialNumber.length)
+        [self setValue:s.serialNumber forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+}
+
+static void hooked_aa_addClientInfoHeaders(id self, SEL _cmd) {
+    if (orig_aa_addClientInfoHeaders) orig_aa_addClientInfoHeaders(self, _cmd);
+    ARForceRequestHeaders(self, ARCurrentSnapshot(NO), "aa_addClientInfoHeaders");
+}
+
+#pragma mark - BAA / Absinthe / attestation
+
+typedef void (^ARObjErrCompletion)(id obj, NSError *error);
+typedef void (^ARBoolHostCompletion)(BOOL exclude, NSError *error);
+
+static NSDictionary *ARMergeAnisetteIntoHeaders(NSDictionary *headers, ARSnapshot *s) {
+    if (!s) return headers;
+    NSMutableDictionary *m =
+        headers ? [headers mutableCopy] : [NSMutableDictionary dictionary];
+    NSDictionary *remote = ARHeaderDictionary(s);
+    for (NSString *k in remote) {
+        m[k] = remote[k];
+    }
+    return m;
+}
+
+static id ARWrapAttestationResult(id data, ARSnapshot *s, const char *tag, NSError *err) {
+    ar_log(@"%s: result=%@ err=%@", tag, ARDescribeObj(data), ARDescribeObj(err));
+    if (data) {
+        AROverlayBAAAttestation(data, s, tag);
+        @try {
+            if ([data respondsToSelector:@selector(attestationHeaders)]) {
+                id hdrs = [data valueForKey:@"attestationHeaders"];
+                if ([hdrs isKindOfClass:[NSDictionary class]] && s) {
+                    [data setValue:ARMergeAnisetteIntoHeaders(hdrs, s)
+                            forKey:@"attestationHeaders"];
+                    ar_log(@"%s: merged remote anisette into attestationHeaders", tag);
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return data;
+}
+
+static void hooked_signingHeadersForRequest(id self, SEL _cmd, id request, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"signingHeadersForRequest: host=%@ snapshot=%d",
+           [request URL].host, s != nil);
+    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+        ar_log(@"signingHeadersForRequest done: %@ err=%@",
+               ARDescribeObj(headers), ARDescribeObj(err));
+        if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
+            headers = ARMergeAnisetteIntoHeaders(headers, s);
+            ar_log(@"signingHeadersForRequest: overlaid remote anisette");
+        }
+        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+    };
+    if (orig_signingHeadersForRequest)
+        orig_signingHeadersForRequest(self, _cmd, request, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_absintheSignatureForData(id self, SEL _cmd, id data, id completion) {
+    ar_log(@"absintheSignatureForData: bytes=%lu",
+           (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0));
+    ARObjErrCompletion wrapped = ^(id sig, NSError *err) {
+        ar_log(@"absintheSignatureForData done: %@ err=%@",
+               ARDescribeObj(sig), ARDescribeObj(err));
+        if (completion) ((ARObjErrCompletion)completion)(sig, err);
+    };
+    if (orig_absintheSignatureForData)
+        orig_absintheSignatureForData(self, _cmd, data, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_signCtrlAttestation(id self, SEL _cmd, id request, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"AKAppleIDSigningController attestationDataForRequest: host=%@",
+           [request URL].host);
+    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+        data = ARWrapAttestationResult(data, s, "signCtrl.attestationDataForRequest", err);
+        if (completion) ((ARObjErrCompletion)completion)(data, err);
+    };
+    if (orig_signCtrlAttestation)
+        orig_signCtrlAttestation(self, _cmd, request, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_attestReqCompletion(id self, SEL _cmd, id request, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"attestationDataForRequest:completion: host=%@", [request URL].host);
+    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+        data = ARWrapAttestationResult(data, s, "attestationDataForRequest:completion", err);
+        if (completion) ((ARObjErrCompletion)completion)(data, err);
+    };
+    if (orig_attestReqCompletion)
+        orig_attestReqCompletion(self, _cmd, request, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_attestReqDataCompletion(id self, SEL _cmd, id reqData, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"attestationDataForRequestData:completion: %@", ARDescribeObj(reqData));
+    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+        data = ARWrapAttestationResult(data, s, "attestationDataForRequestData:completion", err);
+        if (completion) ((ARObjErrCompletion)completion)(data, err);
+    };
+    if (orig_attestReqDataCompletion)
+        orig_attestReqDataCompletion(self, _cmd, reqData, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static id hooked_attestReqDataError(id self, SEL _cmd, id reqData, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"attestationDataForRequestData:error: %@", ARDescribeObj(reqData));
+    id data = orig_attestReqDataError
+                  ? orig_attestReqDataError(self, _cmd, reqData, error)
+                  : nil;
+    return ARWrapAttestationResult(data, s, "attestationDataForRequestData:error",
+                                   error ? *error : nil);
+}
+
+static void hooked_attestPeerCompletion(id self, SEL _cmd, id request, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"fetchPeerAttestationDataForRequest: host=%@", [request URL].host);
+    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+        data = ARWrapAttestationResult(data, s, "fetchPeerAttestationDataForRequest", err);
+        if (completion) ((ARObjErrCompletion)completion)(data, err);
+    };
+    if (orig_attestPeerCompletion)
+        orig_attestPeerCompletion(self, _cmd, request, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_fetchSignedDeviceInfo(id self, SEL _cmd, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"fetchSignedDeviceInfoHeadersWithCompletion:");
+    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+        ar_log(@"fetchSignedDeviceInfoHeaders done: %@ err=%@",
+               ARDescribeObj(headers), ARDescribeObj(err));
+        if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
+            headers = ARMergeAnisetteIntoHeaders(headers, s);
+            ar_log(@"fetchSignedDeviceInfoHeaders: overlaid remote anisette");
+        }
+        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+    };
+    if (orig_fetchSignedDeviceInfo)
+        orig_fetchSignedDeviceInfo(self, _cmd, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_svcAttestDevice(id self, SEL _cmd, id device, id request, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"svc attestationDataForDevice:withRequest: host=%@", [request URL].host);
+    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+        data = ARWrapAttestationResult(data, s, "svc.attestationDataForDevice", err);
+        if (completion) ((ARObjErrCompletion)completion)(data, err);
+    };
+    if (orig_svcAttestDevice)
+        orig_svcAttestDevice(self, _cmd, device, request, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_svcAttestReqData(id self, SEL _cmd, id reqData, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"svc attestationDataForRequestData:completion:");
+    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+        data = ARWrapAttestationResult(data, s, "svc.attestationDataForRequestData", err);
+        if (completion) ((ARObjErrCompletion)completion)(data, err);
+    };
+    if (orig_svcAttestReqData)
+        orig_svcAttestReqData(self, _cmd, reqData, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_svcAbsintheSig(id self, SEL _cmd, id data, id completion) {
+    ar_log(@"svc absintheSignatureForData: bytes=%lu",
+           (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0));
+    ARObjErrCompletion wrapped = ^(id sig, NSError *err) {
+        ar_log(@"svc absintheSignatureForData done: %@ err=%@",
+               ARDescribeObj(sig), ARDescribeObj(err));
+        if (completion) ((ARObjErrCompletion)completion)(sig, err);
+    };
+    if (orig_svcAbsintheSig)
+        orig_svcAbsintheSig(self, _cmd, data, wrapped);
+    else if (completion)
+        ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_svcFetchSignedDI(id self, SEL _cmd, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"svc fetchSignedDeviceInfoHeadersWithCompletion:");
+    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+        ar_log(@"svc fetchSignedDeviceInfoHeaders done: %@ err=%@",
+               ARDescribeObj(headers), ARDescribeObj(err));
+        if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
+            headers = ARMergeAnisetteIntoHeaders(headers, s);
+            ar_log(@"svc fetchSignedDeviceInfoHeaders: overlaid remote anisette");
+        }
+        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+    };
+    if (orig_svcFetchSignedDI) orig_svcFetchSignedDI(self, _cmd, wrapped);
+    else if (completion) ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_baaUpdateFromAnisette(id self, SEL _cmd, id anisette) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"AKBAAAttestationData updateFromAnisetteData: local=%@ remote=%d",
+           anisette ? @"yes" : @"nil", s.mdM.length > 0);
+    id use = anisette;
+    if (s.mdM.length) {
+        id made = ARMakeAnisetteData(s);
+        if (made) use = made;
+    }
+    if (orig_baaUpdateFromAnisette) orig_baaUpdateFromAnisette(self, _cmd, use);
+    AROverlayBAAAttestation(self, s, "baaUpdateFromAnisette");
+}
+
+static void hooked_baaAddAnisetteHeaders(id self, SEL _cmd, id headers) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if ([headers isKindOfClass:[NSMutableDictionary class]] && s.mdM.length) {
+        [(NSMutableDictionary *)headers addEntriesFromDictionary:ARHeaderDictionary(s)];
+        ar_log(@"_addAnisetteHeaders:: injected remote anisette keys");
+    }
+    if (orig_baaAddAnisetteHeaders) orig_baaAddAnisetteHeaders(self, _cmd, headers);
+    else if ([headers isKindOfClass:[NSMutableDictionary class]] && s.mdM.length) {
+        // already injected above
+    }
+    AROverlayBAAAttestation(self, s, "baa_addAnisetteHeaders");
+}
+
+static id hooked_baaAllHeaders(id self, SEL _cmd) {
+    id headers = orig_baaAllHeaders ? orig_baaAllHeaders(self, _cmd) : nil;
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
+        headers = ARMergeAnisetteIntoHeaders(headers, s);
+        ar_log(@"AKBAAAttestationData allHeaders: overlaid remote anisette");
+    } else {
+        ar_log(@"AKBAAAttestationData allHeaders: %@", ARDescribeObj(headers));
+    }
+    return headers;
+}
+
+static id hooked_baaAllHeadersOpts(id self, SEL _cmd, id opts) {
+    id headers = orig_baaAllHeadersOpts ? orig_baaAllHeadersOpts(self, _cmd, opts) : nil;
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
+        headers = ARMergeAnisetteIntoHeaders(headers, s);
+        ar_log(@"AKBAAAttestationData allHeadersWithOptions: overlaid remote anisette");
+    } else {
+        ar_log(@"AKBAAAttestationData allHeadersWithOptions: %@", ARDescribeObj(headers));
+    }
+    return headers;
+}
+
+static BOOL hooked_isStrongDeviceIdentitySupported(id self, SEL _cmd) {
+    if (ARDisableStrongDI()) {
+        ar_log(@"isStrongDeviceIdentitySupported → NO (disableStrongDeviceIdentity)");
+        return NO;
+    }
+    BOOL v = orig_isStrongDeviceIdentitySupported
+                 ? orig_isStrongDeviceIdentitySupported(self, _cmd)
+                 : NO;
+    ar_log(@"isStrongDeviceIdentitySupported → %d", (int)v);
+    return v;
+}
+
+static void hooked_shouldExcludeBAA(id self, SEL _cmd, id process, id host, id completion) {
+    ar_log(@"_shouldExcludeBAAForProcessName:%@ requestHostName:%@", process, host);
+    if (ARDisableStrongDI()) {
+        ar_log(@"_shouldExcludeBAA → YES (disableStrongDeviceIdentity)");
+        if (completion) ((ARBoolHostCompletion)completion)(YES, nil);
+        return;
+    }
+    if (orig_shouldExcludeBAA) orig_shouldExcludeBAA(self, _cmd, process, host, completion);
+    else if (completion) ((ARBoolHostCompletion)completion)(NO, nil);
+}
+
+static void hooked_baaV1Headers(id self, SEL _cmd, id reqData, id attest, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"baaV1HeadersForRequestData:attestationData:completion:");
+    if (attest) AROverlayBAAAttestation(attest, s, "baaV1Headers.pre");
+    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+        ar_log(@"baaV1Headers done: %@ err=%@", ARDescribeObj(headers), ARDescribeObj(err));
+        if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
+            headers = ARMergeAnisetteIntoHeaders(headers, s);
+            ar_log(@"baaV1Headers: overlaid remote anisette");
+        }
+        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+    };
+    if (orig_baaV1Headers) orig_baaV1Headers(self, _cmd, reqData, attest, wrapped);
+    else if (completion) ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_createBAASignature(id self, SEL _cmd, id fields, id completion) {
+    ar_log(@"createBAASignatureForDataFields: count=%lu disableStrongDI=%d",
+           (unsigned long)([fields respondsToSelector:@selector(count)] ? [fields count] : 0),
+           (int)ARDisableStrongDI());
+    ARObjErrCompletion wrapped = ^(id result, NSError *err) {
+        ar_log(@"createBAASignatureForDataFields done: %@ err=%@",
+               ARDescribeObj(result), ARDescribeObj(err));
+        if (completion) ((ARObjErrCompletion)completion)(result, err);
+    };
+    if (orig_createBAASignature) orig_createBAASignature(self, _cmd, fields, wrapped);
+    else if (completion) ((ARObjErrCompletion)completion)(nil, nil);
+}
+
+static void hooked_ak_addAttestationDataHeaders(id self, SEL _cmd) {
+    if (orig_ak_addAttestationDataHeaders) orig_ak_addAttestationDataHeaders(self, _cmd);
+    ARForceRequestHeaders(self, ARCurrentSnapshot(NO), "ak_addAttestationDataHeaders");
+}
+
+#pragma mark - Install
+
+static void ARInstallHooks(void) {
+    ARBridgeBaseURL();
+    ar_log(@"installing hooks (bridge=%@ heavy=%d)", ARBridgeBaseURL(), (int)ARIsHeavyProcess());
+
+    Class ctrl = NSClassFromString(@"AKAnisetteProvisioningController");
+    if (ctrl) {
+        ARReplaceInstanceMethod(ctrl, @selector(anisetteDataWithError:),
+                                (IMP)hooked_anisetteDataWithError, (IMP *)&orig_anisetteDataWithError);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"anisetteDataForURLRequest:error:"),
+                                (IMP)hooked_anisetteDataForURLRequestError,
+                                (IMP *)&orig_anisetteDataForURLRequestError);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchAnisetteDataAndProvisionIfNecessary:error:"),
+                                (IMP)hooked_fetchAnisetteError, (IMP *)&orig_fetchAnisetteError);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"_fetchAnisetteDataAndProvisionIfNecessary:error:"),
+                                (IMP)hooked_fetchAnisetteErrorInternal,
+                                (IMP *)&orig_fetchAnisetteErrorInternal);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"anisetteDataWithCompletion:"),
+                                (IMP)hooked_anisetteDataWithCompletion,
+                                (IMP *)&orig_anisetteDataWithCompletion);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"anisetteDataForURLRequest:completion:"),
+                                (IMP)hooked_anisetteDataForURLRequestCompletion,
+                                (IMP *)&orig_anisetteDataForURLRequestCompletion);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchAnisetteDataAndProvisionIfNecessary:withCompletion:"),
+                                (IMP)hooked_fetchAnisetteCompletion, (IMP *)&orig_fetchAnisetteCompletion);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:"),
+                                (IMP)hooked_fetchAnisetteCompletionInternal,
+                                (IMP *)&orig_fetchAnisetteCompletionInternal);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"provisionWithCompletion:"),
+                                (IMP)hooked_provisionWithCompletion, (IMP *)&orig_provisionWithCompletion);
+    } else {
+        ar_log(@"AKAnisetteProvisioningController not loaded yet");
+    }
+
+    Class device = NSClassFromString(@"AKDevice");
+    if (device) {
+        ARReplaceInstanceMethod(device, @selector(uniqueDeviceIdentifier),
+                                (IMP)hooked_uniqueDeviceIdentifier, (IMP *)&orig_uniqueDeviceIdentifier);
+        ARReplaceInstanceMethod(device, @selector(serverFriendlyDescription),
+                                (IMP)hooked_serverFriendlyDescription, (IMP *)&orig_serverFriendlyDescription);
+        ARReplaceInstanceMethod(device, @selector(localUserUUID),
+                                (IMP)hooked_localUserUUID, (IMP *)&orig_localUserUUID);
+        ARReplaceInstanceMethod(device, @selector(serialNumber),
+                                (IMP)hooked_serialNumber, (IMP *)&orig_serialNumber);
+        ARReplaceInstanceMethod(device, NSSelectorFromString(@"isStrongDeviceIdentitySupported"),
+                                (IMP)hooked_isStrongDeviceIdentitySupported,
+                                (IMP *)&orig_isStrongDeviceIdentitySupported);
+    }
+
+    Class req = NSClassFromString(@"NSMutableURLRequest");
+    if (req) {
+        ARReplaceInstanceMethod(req, @selector(ak_addAnisetteHeaders),
+                                (IMP)hooked_ak_addAnisetteHeaders, (IMP *)&orig_ak_addAnisetteHeaders);
+        ARReplaceInstanceMethod(req, @selector(ak_addClientInfoHeader),
+                                (IMP)hooked_ak_addClientInfoHeader, (IMP *)&orig_ak_addClientInfoHeader);
+        ARReplaceInstanceMethod(req, @selector(ak_addDeviceUDIDHeader),
+                                (IMP)hooked_ak_addDeviceUDIDHeader, (IMP *)&orig_ak_addDeviceUDIDHeader);
+        ARReplaceInstanceMethod(req, @selector(ak_addLocalUserUUIDHashHeader),
+                                (IMP)hooked_ak_addLocalUserUUIDHashHeader,
+                                (IMP *)&orig_ak_addLocalUserUUIDHashHeader);
+        ARReplaceInstanceMethod(req, NSSelectorFromString(@"ak_addDeviceModel"),
+                                (IMP)hooked_ak_addDeviceModel, (IMP *)&orig_ak_addDeviceModel);
+        ARReplaceInstanceMethod(req, NSSelectorFromString(@"ak_addDeviceSerialNumberHeader"),
+                                (IMP)hooked_ak_addDeviceSerialNumberHeader,
+                                (IMP *)&orig_ak_addDeviceSerialNumberHeader);
+        ARReplaceInstanceMethod(req, NSSelectorFromString(@"aa_addClientInfoHeaders"),
+                                (IMP)hooked_aa_addClientInfoHeaders, (IMP *)&orig_aa_addClientInfoHeaders);
+        ARReplaceInstanceMethod(req, NSSelectorFromString(@"ak_addAttestationDataHeaders"),
+                                (IMP)hooked_ak_addAttestationDataHeaders,
+                                (IMP *)&orig_ak_addAttestationDataHeaders);
+    }
+
+    // --- AuthKit BAA / Absinthe (not IDS NAC) ---
+    ar_log(@"BAA hooks: disableStrongDI=%d", (int)ARDisableStrongDI());
+
+    Class signCtrl = NSClassFromString(@"AKAppleIDSigningController");
+    if (signCtrl) {
+        ARReplaceInstanceMethod(signCtrl, NSSelectorFromString(@"signingHeadersForRequest:completion:"),
+                                (IMP)hooked_signingHeadersForRequest,
+                                (IMP *)&orig_signingHeadersForRequest);
+        ARReplaceInstanceMethod(signCtrl, NSSelectorFromString(@"absintheSignatureForData:completion:"),
+                                (IMP)hooked_absintheSignatureForData,
+                                (IMP *)&orig_absintheSignatureForData);
+        ARReplaceInstanceMethod(signCtrl, NSSelectorFromString(@"attestationDataForRequest:completion:"),
+                                (IMP)hooked_signCtrlAttestation,
+                                (IMP *)&orig_signCtrlAttestation);
+    } else {
+        ar_log(@"AKAppleIDSigningController not loaded yet");
+    }
+
+    if (ctrl) {
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequest:completion:"),
+                                (IMP)hooked_attestReqCompletion,
+                                (IMP *)&orig_attestReqCompletion);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequestData:completion:"),
+                                (IMP)hooked_attestReqDataCompletion,
+                                (IMP *)&orig_attestReqDataCompletion);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequestData:error:"),
+                                (IMP)hooked_attestReqDataError,
+                                (IMP *)&orig_attestReqDataError);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchPeerAttestationDataForRequest:completion:"),
+                                (IMP)hooked_attestPeerCompletion,
+                                (IMP *)&orig_attestPeerCompletion);
+        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchSignedDeviceInfoHeadersWithCompletion:"),
+                                (IMP)hooked_fetchSignedDeviceInfo,
+                                (IMP *)&orig_fetchSignedDeviceInfo);
+    }
+
+    Class svc = NSClassFromString(@"AKAnisetteProvisioningService");
+    if (svc) {
+        ARReplaceInstanceMethod(svc, NSSelectorFromString(@"attestationDataForDevice:withRequest:completion:"),
+                                (IMP)hooked_svcAttestDevice, (IMP *)&orig_svcAttestDevice);
+        ARReplaceInstanceMethod(svc, NSSelectorFromString(@"attestationDataForRequestData:completion:"),
+                                (IMP)hooked_svcAttestReqData, (IMP *)&orig_svcAttestReqData);
+        ARReplaceInstanceMethod(svc, NSSelectorFromString(@"absintheSignatureForData:completion:"),
+                                (IMP)hooked_svcAbsintheSig, (IMP *)&orig_svcAbsintheSig);
+        ARReplaceInstanceMethod(svc, NSSelectorFromString(@"fetchSignedDeviceInfoHeadersWithCompletion:"),
+                                (IMP)hooked_svcFetchSignedDI, (IMP *)&orig_svcFetchSignedDI);
+    }
+
+    Class baa = NSClassFromString(@"AKBAAAttestationData");
+    if (baa) {
+        ARReplaceInstanceMethod(baa, NSSelectorFromString(@"updateFromAnisetteData:"),
+                                (IMP)hooked_baaUpdateFromAnisette,
+                                (IMP *)&orig_baaUpdateFromAnisette);
+        ARReplaceInstanceMethod(baa, NSSelectorFromString(@"_addAnisetteHeaders:"),
+                                (IMP)hooked_baaAddAnisetteHeaders,
+                                (IMP *)&orig_baaAddAnisetteHeaders);
+        ARReplaceInstanceMethod(baa, NSSelectorFromString(@"allHeaders"),
+                                (IMP)hooked_baaAllHeaders, (IMP *)&orig_baaAllHeaders);
+        ARReplaceInstanceMethod(baa, NSSelectorFromString(@"allHeadersWithOptions:"),
+                                (IMP)hooked_baaAllHeadersOpts, (IMP *)&orig_baaAllHeadersOpts);
+    } else {
+        ar_log(@"AKBAAAttestationData not loaded yet");
+    }
+
+    Class strongSigner = NSClassFromString(@"AKStrongDeviceIdentitySigner");
+    if (strongSigner) {
+        ARReplaceInstanceMethod(strongSigner,
+                                NSSelectorFromString(@"_shouldExcludeBAAForProcessName:requestHostName:completion:"),
+                                (IMP)hooked_shouldExcludeBAA, (IMP *)&orig_shouldExcludeBAA);
+        ARReplaceInstanceMethod(strongSigner,
+                                NSSelectorFromString(@"baaV1HeadersForRequestData:attestationData:completion:"),
+                                (IMP)hooked_baaV1Headers, (IMP *)&orig_baaV1Headers);
+    }
+
+    Class diWrap = NSClassFromString(@"AKDeviceIdentityWrapper");
+    if (diWrap) {
+        ARReplaceInstanceMethod(diWrap, NSSelectorFromString(@"createBAASignatureForDataFields:completion:"),
+                                (IMP)hooked_createBAASignature, (IMP *)&orig_createBAASignature);
+    }
+
+    if (ARIsHeavyProcess()) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            (void)ARCurrentSnapshot(YES);
+        });
+    }
+}
+
+// Exported so Frida can force hook install if GCD deferred work hasn't run yet.
+__attribute__((visibility("default")))
+void AnisetteRemoteForceInstall(void) {
+    ar_log(@"AnisetteRemoteForceInstall()");
+    ARInstallHooks();
+}
+
+__attribute__((constructor))
+static void AnisetteRemoteInit(void) {
+    // Log immediately (proves ctor ran). Hook install is deferred one hop so
+    // dlopen under Frida's pthread returns before ObjC swizzling.
+    ar_log(@"ctor enter — scheduling hooks");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        ar_log(@"ctor deferred — installing hooks");
+        ARInstallHooks();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                           ARInstallHooks();
+                       });
+    });
+}

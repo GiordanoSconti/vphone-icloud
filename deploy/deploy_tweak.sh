@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Deploy AnisetteRemote into a running vphone guest (RootHide + ElleKit).
+# Usage: ./deploy/deploy_tweak.sh <guest-ip> [ssh-port]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GUEST_IP="${1:-}"
+SSH_PORT="${2:-22}"
+TWEAK_DIR="$ROOT/guest/AnisetteRemote.tweak"
+# RootHide/ElleKit: MobileSubstrate → /usr/lib/TweakInject
+REMOTE_DL="/usr/lib/TweakInject"
+REMOTE_PREF="/Library/Preferences"
+
+if [[ -z "$GUEST_IP" ]]; then
+  echo "usage: $0 <guest-ip> [ssh-port=22]" >&2
+  exit 1
+fi
+
+if [[ ! -f "$TWEAK_DIR/AnisetteRemote.dylib" ]]; then
+  "$ROOT/deploy/build_tweak.sh"
+fi
+
+SSH=(sshpass -p alpine ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$SSH_PORT")
+SCP=(sshpass -p alpine scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "$SSH_PORT")
+
+echo "[deploy] target root@$GUEST_IP:$SSH_PORT"
+
+"${SSH[@]}" "root@$GUEST_IP" "mkdir -p '$REMOTE_DL' '$REMOTE_PREF'"
+
+"${SCP[@]}" \
+  "$TWEAK_DIR/AnisetteRemote.dylib" \
+  "$TWEAK_DIR/AnisetteRemote.plist" \
+  "root@$GUEST_IP:$REMOTE_DL/"
+
+"${SCP[@]}" \
+  "$TWEAK_DIR/com.vphone.anisette-remote.plist" \
+  "root@$GUEST_IP:$REMOTE_PREF/"
+
+# ldid ad-hoc if available on guest; else rely on JB amfi patches.
+"${SSH[@]}" "root@$GUEST_IP" "bash -s" <<'EOF'
+set -e
+DL=/usr/lib/TweakInject
+if command -v ldid >/dev/null 2>&1; then
+  ldid -S "$DL/AnisetteRemote.dylib" || true
+fi
+chmod 755 "$DL/AnisetteRemote.dylib"
+chmod 644 "$DL/AnisetteRemote.plist"
+chmod 644 /Library/Preferences/com.vphone.anisette-remote.plist
+# Bounce akd so hooks load.
+killall akd 2>/dev/null || true
+killall accountsd 2>/dev/null || true
+echo "[deploy] installed; akd bounced"
+ls -la "$DL"/AnisetteRemote*
+EOF
+
+echo "[deploy] done. Check guest log: /tmp/anisette_remote.log"
+echo "[deploy] Ensure host bridge is up: ./deploy/run_bridge.sh"

@@ -1,0 +1,13 @@
+.DS_Store
+*.dylib
+*.o
+__pycache__/
+*.pyc
+.venv/
+._*
+
+deploy/diag/
+
+# build artifacts / deps
+node_modules/
+deploy/_*.js
