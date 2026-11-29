@@ -92,3 +92,9 @@ run looks like in the two logs is in [RUNBOOK.md §2](docs/RUNBOOK.md#2-sign-in)
 
 Files in `deploy/diag/` contain session tokens, the phone's push token and account
 identifiers in clear text. They are git-ignored: do not commit or share them.
+
+## Credits
+
+This project builds on [vphone-cli](https://github.com/Lakr233/vphone-cli) by
+[Lakr233](https://github.com/Lakr233) — the Virtualization.framework guest that
+hosts the in-VM Apple ID / iCloud sign-in flow.

@@ -168,3 +168,34 @@ call that is known to derive (e.g. a successful unlock/verify) in the same guest
 - Repeat the call once with pair 3 = (NULL, 0): skips 2, 3, 4, 5, 11, 12.
   rc -2 (kext table entry 36, value not looked up; not e00002ce) would then mean the bag demands a blob (bag[7] bit2);
   rc 0 means the blob path was the cause; rc -5 again means it is 0, 1 or 6..17.
+
+---
+
+# Runtime result: selector 15 arguments (2026-11-29, 22:46)
+
+`deploy/aks_sel15_probe.py`, read-only run, one attempt from Settings:
+
+    scalars=12 handle=-3 s1=0x0 s2=0x0 options=0x4
+    old    : ptr=set len=16
+    new    : ptr=set len=16
+    blob   : (0, 0)
+    pair 4 : (0, 0)
+    return 0xe00002ce
+
+What it settles:
+
+- **No blob is passed.** keybagd's "has blob" log line is not about pair 3. Checks
+  2, 3, 4, 5, 11 and 12 are not executed, so they are ruled out. The `--drop-blob`
+  test is pointless: the call already goes out without a blob.
+- **The secrets are not the passcode bytes.** options bit 2 makes 0x1558a0 -> 0x1556c4
+  treat each 16-byte pair as a handle: 0x1757cc(handle) looks up a context, then
+  0x1757dc(ctx, 0xd, 0x2bd, buf, &len) or 0x17580c(ctx, 5, buf, &len) fetch up to 0x80
+  bytes from it (credential-manager imports; the stubs are outside __text). A failed
+  lookup returns -32, which the kext table maps to e007c01a, not e00002ce: both
+  lookups therefore succeeded. What they returned (in particular whether the old
+  secret came back empty) is not visible from outside.
+- Kext table re-read in full: -5 is the only sks code that maps to e00002ce
+  (-2 -> e00002e2, -32 -> e007c01a).
+
+Still possible: 0, 1, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17. Check 6 (old secret) is the
+first one that depends on what the handle lookup returned.
