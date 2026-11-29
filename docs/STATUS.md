@@ -56,5 +56,7 @@ vphone600 firmware) shows:
 
 Which of the 18 fires is **not determined**. Two runtime tests in the guest decide it
 (`deploy/aks_sel15_probe.py`): dumping the arguments `keybagd` passes, and repeating
-the call once without the optional blob. The script has not been run yet. Working
-notes are kept outside the repository, in `deploy/diag/sep/`.
+the call once without the optional blob. The script has not been run yet. The
+full notes, with addresses and the table of the 18 checks, are in
+[SEP-PASSCODE-NOTES.md](SEP-PASSCODE-NOTES.md); `deploy/sep_split.py` and
+`deploy/sep_disasm.py` reproduce the disassembly they refer to.
