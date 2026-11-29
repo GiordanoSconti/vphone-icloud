@@ -1,35 +1,93 @@
 # VPhoneCliAKD
 
-In-guest Apple ID / iCloud sign-in for [vphone-cli](https://github.com/Lakr233/vphone-cli) using **ADI/Anisette from a real jailbroken iPhone** (via AnisetteMiddleware), not a fake SEP.
+In-guest Apple ID / iCloud sign-in for [vphone-cli](https://github.com/Lakr233/vphone-cli).
+The device-bound parts of the sign-in (ADI/Anisette, APNs push token, AppleAccount
+Absinthe/NAC) are computed by a **real jailbroken iPhone** and served to the guest
+through Frida agents. The guest only needs `frida-server`: no tweak, no fake SEP.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). To start the stack, sign in and run diagnostics, follow [docs/RUNBOOK.md](docs/RUNBOOK.md); current state is in [docs/STATUS.md](docs/STATUS.md).
+- How to start the stack, sign in and run diagnostics: [docs/RUNBOOK.md](docs/RUNBOOK.md)
+- What works and what does not: [docs/STATUS.md](docs/STATUS.md)
+- Design and why it is built on Frida agents: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+## How it works
+
+```
+guest Settings ──► guest akd ◄── Frida agent (run_agent.sh)
+                                   │  anisette headers, push token
+                                   ▼
+                           host mint bridge :6972
+                                   ▼
+                          AnisetteMiddleware :6971
+                                   ▼
+                           Frida ► real iPhone akd
+
+guest Preferences ◄── Absinthe bridge (absinthe_bridge.sh) ──► real iPhone Settings
+                      proxies the three AAAbsintheContext (NAC) operations
+```
 
 ## Prerequisites
 
-- Apple Silicon Mac running a `jb` or `exp` vphone-cli VM (TweakLoader)
-- AnisetteMiddleware up with Frida attached to real-device `akd` (`http://127.0.0.1:6971`)
-- Guest can reach host vmnet gateway (NAT default)
+This project does not create or jailbreak anything. Before you start you must
+already have **both** of these, each **jailbroken** and each running **`frida-server`**:
+
+1. **A vphone-cli VM** (`jb` or `exp` variant) on an Apple Silicon Mac — the guest
+   where you sign in. `frida-server` must be reachable from the Mac
+   (default `192.168.64.10:27042`).
+2. **A real iPhone** — the device that computes the Anisette data, the push token
+   and the Absinthe/NAC signatures. `frida-server` must be reachable from the Mac
+   (default `192.168.0.216:27042`). During sign-in it has to stay connected,
+   unlocked and with the screen on.
+
+Without either one, or without the jailbreak and `frida-server` on either one,
+nothing here works.
+
+Also needed on the Mac:
+
+- AnisetteMiddleware (separate repo: iCloudKitExtractor) and .NET to run it
+- Python 3 with the `frida` package
+- Node.js/npm (the agents are built with `frida-compile` on first run)
 
 ## Quick start
 
+Addresses are the lab defaults; see the runbook for the table and the overrides
+(`PHONE_FRIDA`, `PYTHON`). Each step has a check in the runbook: do not go on until it passes.
+
 ```bash
-# 1. Host mint proxy (guest → :6972 → middleware :6971)
-python3 host/anisette-vsock-bridge/bridge.py
+# 1. Real iPhone: connected, unlocked, screen on, frida-server running
+nc -z -w3 192.168.0.216 27042 && echo "phone frida OK"
 
-# 2. Build + deploy tweak into the guest
-./deploy/build_tweak.sh
-./deploy/deploy_tweak.sh <guest-ip>   # ssh root@IP (port 22), password alpine
+# 2. AnisetteMiddleware (from the iCloudKitExtractor build output)
+dotnet ./AnisetteMiddleware.dll --headless
 
-# 3. Smoke mint from guest (optional)
-./deploy/smoke_mint.sh <guest-ip>
+# 3. Host mint bridge (:6972 -> middleware :6971) — leave running
+./deploy/run_bridge.sh
+
+# 4. Guest frida-server (guest, over SSH; does not survive a VM reboot otherwise)
+launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
+
+# 5. akd agent: anisette + push token — leave running
+./deploy/run_agent.sh 2>&1 | tee -i deploy/diag/signin.log
+
+# 6. Absinthe bridge — open Settings in the guest first, leave running
+./deploy/absinthe_bridge.sh 2>&1 | tee -i deploy/diag/absinthe.log
 ```
 
-Then on the guest: **Settings → Sign in to your iPhone** with an Apple ID. Watch `/tmp/anisette_remote.log` on the guest.
+Then in the guest: **Settings → Sign in** with an Apple ID and password. What a good
+run looks like in the two logs is in [RUNBOOK.md §2](docs/RUNBOOK.md#2-sign-in).
 
 ## Layout
 
 | Path | Role |
 |------|------|
-| `guest/AnisetteRemote.tweak/` | AuthKit hooks in guest `akd` |
-| `host/anisette-vsock-bridge/` | Host mint proxy + vsock integration notes |
-| `deploy/` | Build / SCP / smoke scripts |
+| `deploy/run_agent.sh`, `anisette_frida_agent.py`, `agent-src/agent.js` | Frida agent in guest `akd`: anisette and push token |
+| `deploy/absinthe_bridge.sh`, `absinthe_bridge.py`, `agent-src/absinthe_guest.js` | Absinthe/NAC bridge between guest Preferences and the phone |
+| `deploy/run_bridge.sh`, `host/anisette-vsock-bridge/` | Host mint bridge in front of AnisetteMiddleware |
+| `deploy/trace_services.sh`, `objc_map.py`, `push_probe.sh`, `phone_push_token.py`, `catch_spawn.py` | Read-only diagnostics (runbook §3) |
+| `deploy/diag/` | Captured logs, git-ignored |
+| `docs/` | Runbook, status, architecture notes |
+| `guest/` | Earlier tweak-based approach (AnisetteRemote.tweak, TweakLoader). Not used any more |
+
+## Logs
+
+Files in `deploy/diag/` contain session tokens, the phone's push token and account
+identifiers in clear text. They are git-ignored: do not commit or share them.
