@@ -1,0 +1,229 @@
+# Runbook — starting the stack, signing in, diagnostics
+
+Operational guide for the in-guest Apple ID sign-in. For what works and what
+does not, see [STATUS.md](STATUS.md); for the design, [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Addresses used below are the lab defaults — adjust to your setup:
+
+| What | Default |
+|------|---------|
+| Guest frida-server | `192.168.64.10:27042` |
+| Real iPhone frida-server | `192.168.0.216:27042` (override with `PHONE_FRIDA=host:port`) |
+| AnisetteMiddleware | `http://127.0.0.1:6971` |
+| Host mint bridge | `http://127.0.0.1:6972` |
+| Guest UDID (usbmux) | `0000FE01-…` (`idevice_id -l`) |
+| Python | `/Library/Frameworks/Python.framework/Versions/3.13/bin/python3` (override with `PYTHON=`) |
+
+All commands run from the repository root on the Mac unless marked *(guest)*.
+
+## 1. Start order
+
+Each step has a check. Do not go on until the check passes.
+
+### 1.1 Real iPhone
+
+Connected, **unlocked, screen on**, frida-server running. The Absinthe bridge
+spawns Settings on the phone and needs it in the foreground.
+
+```bash
+nc -z -w3 192.168.0.216 27042 && echo "phone frida OK"
+```
+
+### 1.2 AnisetteMiddleware (separate repo: iCloudKitExtractor)
+
+The app host does not find a Homebrew .NET by itself; run the DLL through `dotnet`:
+
+```bash
+cd <iCloudKitExtractor>/src/AnisetteServer.Mac/bin/Release/net10.0
+dotnet ./AnisetteMiddleware.dll --headless
+```
+
+Check — must return JSON whose `X-Mme-Device-Id` is the phone's 40-hex UDID
+(not `0000FE01-…`) and a current `X-Apple-I-Client-Time`:
+
+```bash
+curl -sS -i http://127.0.0.1:6971/v1/get_headers
+```
+
+If the process is alive but nothing listens on 6971, it lost the phone:
+reconnect/unlock the phone and restart it.
+
+### 1.3 Host mint bridge
+
+```bash
+./deploy/run_bridge.sh          # leave running
+curl -sS -i "http://127.0.0.1:6972/v1/get_headers?fresh=1"   # same JSON, HTTP 200
+```
+
+Use `curl -sS -i`, never plain `-s`: `-s` hides connection errors and an empty
+reply looks like a JSON problem.
+
+### 1.4 Guest frida-server
+
+It does not survive a VM reboot unless loaded as a daemon. *(guest, over SSH)*:
+
+```bash
+launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
+launchctl list | grep -i frida
+```
+
+Manual start, if the daemon is not available:
+
+```bash
+FS=$(command -v frida-server || find / -name frida-server -type f 2>/dev/null | head -1)
+nohup "$FS" -l 0.0.0.0 >/dev/null 2>&1 &
+```
+
+Check from the Mac:
+
+```bash
+nc -z -w3 192.168.64.10 27042 && echo "guest frida OK"
+```
+
+### 1.5 akd agent (anisette + push token)
+
+```bash
+./deploy/run_agent.sh 2>&1 | tee -i deploy/diag/signin.log
+# args: [guest-frida] [bridge-url] [phone-frida | none]
+```
+
+Expected at startup:
+
+- `[host] phone push token: len=64 …`
+- `[agent] hooks installed: 30`
+- `[host] status: {… 'haveSnap': True}`
+- then `[host] push MD=… t=…` every 10 s, with the value changing over time
+
+Pass `none` as third argument to run without the phone's push token.
+
+### 1.6 Absinthe bridge (AppleAccount NAC)
+
+Open **Settings in the guest** first, then:
+
+```bash
+./deploy/absinthe_bridge.sh 2>&1 | tee -i deploy/diag/absinthe.log
+```
+
+Expected:
+
+- `[phone] signer ready (com.apple.Preferences pid=…)`
+- three lines `proxied -[AAAbsintheContext …]`
+- `[guest] Preferences hook installed=True`
+
+If Settings in the guest is closed and reopened, the bridge re-attaches by itself.
+
+## 2. Sign in
+
+With 1.1–1.6 running: guest Settings → Sign in → Apple ID and password.
+
+What a good run looks like:
+
+| Log | Lines |
+|-----|-------|
+| `signin.log` | `fetchAuthMode` → `ec=0`; `GsService2` twice → `ec=0`; `postdata` → `status=200`, `liveness` |
+| `absinthe.log` | `TgBfoO2wtF5L` (cert → request), `R6XtwiyjL3q2` → `true`, `cao1NI5PNJBn` (signatures) |
+
+The three obfuscated `AAAbsintheContext` selectors map to NAC init, key
+establishment and sign, in that order.
+
+Keep attempts few and deliberate. Repeated failed sign-ins got the password
+exchange refused for a while (`-22406`, then `-20970`) even with correct
+credentials and a different account; it cleared by itself.
+
+## 3. Diagnostics
+
+All read-only. Output goes to `deploy/diag/`, which is git-ignored.
+
+### 3.1 Guest syslog (no Frida needed)
+
+```bash
+idevice_id -l
+idevicesyslog -u <guest-udid> \
+  -p 'accountsd|akd|Preferences|cloudd|apsd|identityservicesd|adid|amsaccountsd' \
+  > deploy/diag/guest_syslog.log 2>&1
+```
+
+Always filter with `-p`: unfiltered, the guest's Maps widget floods the log
+(tens of MB per minute). Start it **before** the action you want to capture.
+Many values are redacted as `<private>` by iOS.
+
+### 3.2 Network and NSError trace of a guest process
+
+```bash
+./deploy/trace_services.sh --procs Preferences,cloudd,apsd 2>&1 | tee -i deploy/diag/services.log
+```
+
+Prints Apple/iCloud requests, status codes, error bodies and NSErrors, tagged
+by process. The process must be running (open Settings for `Preferences`).
+
+### 3.3 ObjC class map (guest or phone)
+
+```bash
+PY=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3
+$PY deploy/objc_map.py --host 192.168.64.10:27042 --process Preferences --match 'Absinthe|NAC'
+$PY deploy/objc_map.py --host 192.168.0.216:27042 --spawn com.apple.Preferences --match 'Absinthe|NAC'
+```
+
+Use `--pid` on the phone while the Absinthe bridge is running: `--spawn`
+restarts the Settings instance the bridge is using.
+
+### 3.4 Push token
+
+```bash
+$PY deploy/phone_push_token.py --host 192.168.0.216:27042            # phone, redacted
+./deploy/push_probe.sh --host 192.168.64.10:27042                    # guest: classes + token state
+```
+
+### 3.5 Attaching to a daemon at launch
+
+```bash
+$PY deploy/catch_spawn.py --process accountsd 2>&1 | tee -i deploy/diag/catch.log
+# then (guest): killall -9 accountsd, and open Settings so launchd restarts it
+```
+
+While gating is on, every process launched in the guest is paused until the
+script resumes it — do not leave it running idle; Ctrl-C always turns it off.
+
+### 3.6 Reading the akd log
+
+```bash
+grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/signin.log | tail -80
+```
+
+## 4. Error reference
+
+| Where | Code / message | Meaning here | Fix |
+|-------|----------------|--------------|-----|
+| `akd` | `AKUnderlyingADIErrors -45017`, `AKAnisetteError -8025/-8004` | guest ADI is not provisioned | agent hooks on `AKNativeAnisetteService` (1.5) |
+| GSA | HTTP 434 + `X-Apple-I-MD-DATA`, `ec=-22421` | one-time password too old, server asks for resync | fresh mint (`?fresh=1`), 10 s refresh — already in the agent |
+| GSA | `ec=-22410` | identity headers not coherent | all headers must come from the same mint |
+| GSA | `ec=-22406`, `ec=-20970` | credentials refused; also seen as temporary throttling | check the password; otherwise wait |
+| `gsas…/postdata` | 401 `ec=-800012` "Push token is invalid" | guest has no APNs token | phone token via `--phone` (1.5) |
+| Preferences | `AAAbsintheError -44303` (AppleAccount `-4403`) | NAC session cannot start in the VM | Absinthe bridge (1.6) |
+| `curl` | exit 7 | nothing listening on that port | start the service (1.2 / 1.3) |
+| Frida | `timeout was reached`, crash "while initializing suspended process", `connection is closed` | process cannot be instrumented on this guest (`accountsd`, `fairplayd`) | none known |
+| phone Frida | `connection is closed` on script load | the phone's frida-server drops large bundles | use the raw-runtime scripts (`objc_map.py`, `phone_push_token.py`) |
+
+## 5. Troubleshooting
+
+- **Log stops in the middle of a flow** — output was buffered or `tee` was killed
+  by Ctrl-C. `run_agent.sh` runs Python unbuffered; keep using `tee -i`.
+- **Settings in the guest hangs** — stop the bridges, close and reopen Settings;
+  if it stays stuck, reboot the VM and redo 1.4–1.6.
+- **`haveSnap: False` or `mint fetch failed`** — the mint chain is down; recheck 1.2 and 1.3.
+- **Agent shows no `phone push token` line** — phone unreachable or locked; recheck 1.1.
+
+## 6. Known limits
+
+- No passcode can be set: the guest has no system keybag (`systembag.kb`);
+  `keybagd` fails with `change-secret failed e00002ce`.
+- Keychain adds from `accountsd` fail with `-25293`.
+- The CDP/Octagon daemon is absent, so iCloud Keychain trust and Advanced Data
+  Protection are not available.
+- `accountsd` and `fairplayd` cannot be instrumented with Frida.
+
+## 7. Handling the logs
+
+Files in `deploy/diag/` contain session tokens, the phone's push token and
+account identifiers in clear text. They are git-ignored: do not commit or
+share them, and delete them when no longer needed.

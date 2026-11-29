@@ -2,7 +2,7 @@
 
 In-guest Apple ID / iCloud sign-in for [vphone-cli](https://github.com/Lakr233/vphone-cli) using **ADI/Anisette from a real jailbroken iPhone** (via AnisetteMiddleware), not a fake SEP.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). To start the stack, sign in and run diagnostics, follow [docs/RUNBOOK.md](docs/RUNBOOK.md); current state is in [docs/STATUS.md](docs/STATUS.md).
 
 ## Prerequisites
 
