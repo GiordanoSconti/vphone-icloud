@@ -52,6 +52,10 @@ Also needed on the Mac:
 Addresses are the lab defaults; see the runbook for the table and the overrides
 (`PHONE_FRIDA`, `PYTHON`). Each step has a check in the runbook: do not go on until it passes.
 
+If the phone's address differs from the default, it must be changed in three places
+(the middleware's own `middleware.json`, `run_agent.sh`, `absinthe_bridge.sh --phone`):
+see [RUNBOOK.md §1.0](docs/RUNBOOK.md#10-if-the-phones-or-the-guests-address-changed).
+
 ```bash
 # 1. Real iPhone: connected, unlocked, screen on, frida-server running
 nc -z -w3 192.168.0.216 27042 && echo "phone frida OK"

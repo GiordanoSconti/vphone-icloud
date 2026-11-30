@@ -8,7 +8,7 @@ Addresses used below are the lab defaults — adjust to your setup:
 | What | Default |
 |------|---------|
 | Guest frida-server | `192.168.64.10:27042` |
-| Real iPhone frida-server | `192.168.0.216:27042` (override with `PHONE_FRIDA=host:port`) |
+| Real iPhone frida-server | `192.168.0.216:27042` — set in **three** places, see [1.0](#10-if-the-phones-or-the-guests-address-changed) |
 | AnisetteMiddleware | `http://127.0.0.1:6971` |
 | Host mint bridge | `http://127.0.0.1:6972` |
 | Guest UDID (usbmux) | `0000FE01-…` (`idevice_id -l`) |
@@ -19,6 +19,20 @@ All commands run from the repository root on the Mac unless marked *(guest)*.
 ## 1. Start order
 
 Each step has a check. Do not go on until the check passes.
+
+### 1.0 If the phone's or the guest's address changed
+
+The phone's address is not read from one place. When it changes (new Wi-Fi, new
+DHCP lease) all three must be updated, or the stack starts but sign-in fails:
+
+| Component | Where the phone address comes from |
+|-----------|------------------------------------|
+| AnisetteMiddleware (1.2) | `fridaHost` in its own `middleware.json` — **not** in this repo, no command-line flag, see 1.2 |
+| akd agent (1.5) | third argument of `run_agent.sh`, or `PHONE_FRIDA=host:port` |
+| Absinthe bridge (1.6) | `--phone host:port` (it does **not** read `PHONE_FRIDA`) |
+
+The guest address is the first argument of `run_agent.sh` and `--guest host:port`
+for the Absinthe bridge. The middleware does not use it.
 
 ### 1.1 Real iPhone
 
@@ -38,6 +52,31 @@ cd <iCloudKitExtractor>/src/AnisetteServer.Mac/bin/Release/net10.0
 dotnet ./AnisetteMiddleware.dll --headless
 ```
 
+At startup it prints the phone it will talk to:
+
+```
+Listening http://127.0.0.1:6971 → Frida 192.168.0.216:27042 · NAC /validation-data · HTTP (no cert)
+```
+
+If that is not the phone's current address, stop it and fix `fridaHost` in
+`middleware.json`. Headless mode has no flag for it, and `FRIDA_ANISETTE_HOST`
+is overwritten from the file. The file is in the middleware's data root, the
+first of these that applies:
+
+1. `$ANISETTE_LICENSE_ROOT/middleware.json`, if that variable is set
+2. `~/Library/Application Support/iCloudKitExtractor/AnisetteMiddleware/middleware.json`
+3. `~/Library/Application Support/ForensisLab/AnisetteMiddleware/middleware.json`
+   (legacy folder, still used when it holds data and 2 does not)
+
+```bash
+CFG=~/Library/Application\ Support/iCloudKitExtractor/AnisetteMiddleware/middleware.json
+grep -n fridaHost "$CFG"
+sed -i '' 's/"fridaHost": *"[^"]*"/"fridaHost": "192.168.1.157:27042"/' "$CFG"   # new phone address
+```
+
+Starting the middleware without `--headless` opens its window, where the same
+field can be edited and saved.
+
 Check — must return JSON whose `X-Mme-Device-Id` is the phone's 40-hex UDID
 (not `0000FE01-…`) and a current `X-Apple-I-Client-Time`:
 
@@ -47,6 +86,9 @@ curl -sS -i http://127.0.0.1:6971/v1/get_headers
 
 If the process is alive but nothing listens on 6971, it lost the phone:
 reconnect/unlock the phone and restart it.
+
+If `curl` times out instead (exit 28, 0 bytes), the middleware is listening but
+cannot reach the phone's `akd`: almost always a stale `fridaHost` (above).
 
 ### 1.3 Host mint bridge
 
@@ -85,6 +127,8 @@ nc -z -w3 192.168.64.10 27042 && echo "guest frida OK"
 ```bash
 ./deploy/run_agent.sh 2>&1 | tee -i deploy/diag/signin.log
 # args: [guest-frida] [bridge-url] [phone-frida | none]
+# phone on another address:
+PHONE_FRIDA=192.168.1.157:27042 ./deploy/run_agent.sh 2>&1 | tee -i deploy/diag/signin.log
 ```
 
 Expected at startup:
@@ -102,6 +146,8 @@ Open **Settings in the guest** first, then:
 
 ```bash
 ./deploy/absinthe_bridge.sh 2>&1 | tee -i deploy/diag/absinthe.log
+# non-default addresses (PHONE_FRIDA is not read here):
+./deploy/absinthe_bridge.sh --guest 192.168.64.10:27042 --phone 192.168.1.157:27042 2>&1 | tee -i deploy/diag/absinthe.log
 ```
 
 Expected:
@@ -201,6 +247,7 @@ grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/si
 | `gsas…/postdata` | 401 `ec=-800012` "Push token is invalid" | guest has no APNs token | phone token via `--phone` (1.5) |
 | Preferences | `AAAbsintheError -44303` (AppleAccount `-4403`) | NAC session cannot start in the VM | Absinthe bridge (1.6) |
 | `curl` | exit 7 | nothing listening on that port | start the service (1.2 / 1.3) |
+| `curl` | exit 28 (timeout) on `:6971` and `:6972` | middleware cannot reach the phone | fix `fridaHost` in `middleware.json` (1.2), restart the middleware |
 | Frida | `timeout was reached`, crash "while initializing suspended process", `connection is closed` | process cannot be instrumented on this guest (`accountsd`, `fairplayd`) | none known |
 | phone Frida | `connection is closed` on script load | the phone's frida-server drops large bundles | use the raw-runtime scripts (`objc_map.py`, `phone_push_token.py`) |
 
@@ -211,6 +258,9 @@ grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/si
 - **Settings in the guest hangs** — stop the bridges, close and reopen Settings;
   if it stays stuck, reboot the VM and redo 1.4–1.6.
 - **`haveSnap: False` or `mint fetch failed`** — the mint chain is down; recheck 1.2 and 1.3.
+  With `mint fetch failed: timed out` and a correct `phone push token` line, the
+  agent reaches the phone but the middleware does not: its `fridaHost` is stale (1.0).
+  Do not attempt a sign-in in this state.
 - **Agent shows no `phone push token` line** — phone unreachable or locked; recheck 1.1.
 
 ## 6. Known limits
