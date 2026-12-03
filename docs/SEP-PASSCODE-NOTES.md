@@ -353,3 +353,137 @@ returns and what the driver behind command 0x15ff8 does in the VM.
 
 Static analysis stops here: every remaining question is about the behaviour of the
 SEP driver endpoint under pass_ocelot, which is outside the firmware apps.
+
+---
+
+# Host side of the VM's SEP (2026-12-03)
+
+Read-only look at the VM bundle (vphone-cli 2.19.0, cloudOS 26.4 + iOS 27.2, variant jb).
+
+- config.plist: platformType vresearch101; romImages.avpSEPBooter = OpenSEP.bin
+  (147 KB, shipped by vphone-cli, not Apple's SEP ROM); sepStorage = SEPStorage.
+- SEPStorage: 512 KB, only the first 9 blocks of 4 KB are used. 0x200-byte sectors,
+  each starting with {u32 checksum, u32 counter, u32 id, u32 size}.
+  Block 2 (id 0x00202001, 0x22 data bytes) has counter 0x3b and is the only block
+  that differs from the template the VM was cloned from. Blocks 3..7 are five
+  entries (ids 0x00201002, …06, …0a, …0e, …12; size 0x32) with counter 1 and all-zero data.
+- Its modification time is the VM boot (2026-12-02 20:00 UTC); the passcode attempts
+  of 2026-12-03 03:58..04:27 UTC did not change it. Caveat: if the framework maps the
+  file, the time stamp may lag; a sector-by-sector comparison around one attempt
+  is the proper test (hashes taken at 06:59 UTC, comparison pending).
+- PatchPlan.plist, patches that touch this area: kernel-cfw-aks_unlock_bag,
+  system-seputil-boot-gigalocker_uuid, system-gigalocker-boot-rename (enabled);
+  sep-boot-vresearch101_sepd_dispatch (listed as not applicable to this build).
+  What each one changes has not been read: the patch definitions are in vphone-cli,
+  not in the VM bundle.
+
+Result of the comparison (2026-12-03, hashes at 06:59 UTC, one normal passcode attempt
+from Settings, read again at 07:01 UTC): no sector of SEPStorage changed, and its
+modification time is still the boot time. A failed passcode attempt writes nothing
+to the SEP storage file while the VM is running. Not yet checked: whether anything is
+flushed to the file when the VM shuts down.
+
+---
+
+# What vphone-cli itself says (2026-12-03, source tree read locally)
+
+- OpenSEP is only the SEP boot ROM (replacement for AVPSEPBooter: mailbox protocol,
+  image loading, hand-off). It does not implement storage; the storage file belongs
+  to the Virtualization framework's SEP device.
+- `Research/Guest/screen_unlock.md`, section "Why a passcode cannot be set"
+  (2026-10-05): same symptom (keybagd `change-secret failed e00002ce`, kernel
+  `sel: 15 ret: e00002ce`), upstream issue #467 closed without a cause. Their
+  explanation: no system keybag (`MKB_INIT: No system keybag found`), device tree
+  with `no-effaceable-storage`, SEP firmware from the cloudOS (PCC) IPSW, whose nodes
+  have no user passcode. Their conclusion: vphone does not support a passcode;
+  making it work would mean changing how the guest's keystore is provisioned at
+  restore and boot.
+- The patches near this area do something else: `kernel-cfw-aks_unlock_bag` lets the
+  kext accept the five-argument unlock call of newer userlands; the seputil/gigalocker
+  patches fix the gigalocker file name to `AA.gl`.
+
+Our notes agree with that conclusion and go one level further down: the call is
+well-formed, the failure needs a non-empty new secret, that path goes through the
+slot machinery and the `pass` service, and nothing reaches the SEP storage file.
+
+---
+
+# SEP firmware modification: groundwork (2026-12-03)
+
+Read-only findings, plus one offline artefact. Nothing has been installed in any VM.
+
+- vphone-cli does not patch the SEP firmware on this build (cloudOS 26.4 with
+  vphone600 components): the running sks is the stock one disassembled here.
+- OpenSEP checks the firmware's certificate chain, logs the result and continues
+  (its build does not enforce image trust), so a modified SEP firmware can be loaded.
+- vphone-cli already has one SEP patch for other builds
+  (`FirmwarePatcher/SEP/SEPResearchBoardPatcher.swift`): an in-place edit of SEPD in
+  the legion2 image, followed by recomputing the app's FIPS self-test value,
+  HMAC-SHA256 with an all-zero key over `__text`, stored in `__TEXT,__fipspost_hmac`.
+  Checked here: the stock sks, SEPD and pass_ocelot all match that formula.
+  Its comment also says vphone600's SEPD sends one operation (0x31) to a shared handler
+  that zeroes the reply.
+- 0x1134a0() in sks is "expert property 0x43a5 >= 2". The property table (20 ids,
+  0x188038) is filled from the SEP service "XPRT" (0x113878). pass_ocelot reads the
+  same property at start-up. Where XPRT gets the value was not found (the constant
+  appears in no other app).
+- Correction to the earlier sections: bag[392], the third argument of 0x11a234 and
+  the first of 0x158a00, is the derivation iteration count (set from 0x114128 /
+  100000), not a slot number. 0x158a00 is the hardware-bound derivation step.
+
+## Candidate patch
+
+`deploy/sep_patch_sks.py` writes a copy of the firmware with one instruction changed
+in sks, 0x11e0d4 `bl 0x1134a0` -> `mov w0, #0`, and the HMAC recomputed (35 bytes
+differ in total). Effect by reading: 0x11e07c returns slot 0xff, 0x11e160 clears the
+slot flags (0x600), runs the same derivation the empty passcode already uses and
+skips 0x1744d8 / 0x13f718 / 0x11a3cc; the new bag is stored without slot flags, so
+later unlocks do not look for a slot either.
+
+Not tested. Unknowns: whether the remaining checks pass, the commit step that
+returned -1 in the empty -> empty test, whether the firmware in the VM is byte-identical
+to the copy analysed, and how to install a modified SEP firmware in an existing guest.
+A passcode set this way has no attempt counter behind it: it is weaker than on a
+real device.
+
+---
+
+# Result: found with diagnostic firmware, fixed (2026-12-03)
+
+The modified firmware was installed in the guest by replacing
+`usr/standalone/firmware/sep-firmware.img4` on the preboot volume (payload identical to
+the analysed copy; the boot chain loads it although it no longer matches the manifest).
+
+Four builds, one attempt each, return code read with `aks_sel15_probe.py`:
+
+| Build | Return | Meaning |
+|---|---|---|
+| slot patch only (0x11e0d4) | e00002ce | no effect |
+| + `--diag` | e007c018 | check 8, the new secret (0x12e898); also proves the firmware is live |
+| + check 8 returning its own code | e00002bc | -1 from inside 0x125554 |
+| + the two -1 sites renumbered | e007c01f | 0x1257c8: the bag is NOT on the flag-bit-14 path, and 0x118320 fails |
+
+So several earlier readings in this file were about a branch this guest never takes:
+the bit-14 path (0x11e160, slot allocation, the `pass` service) is not used, and the
+slot patch could not have helped. The SEP storage observations still hold but are not
+the cause.
+
+The path actually taken, 0x125554 without bit 14: fresh 20-byte salt, iteration count
+from 0x11416c, then 0x118320 -> 0x11832c -> 0x118210 -> 0x1180d0. There the derivation
+type comes from 0x118060: 5, or 8 when bag[7] bit 4 (flag bit 28) is set. Both run
+0x117b40 (0x14d2f8) and then 0x117c84 -> 0x158ad4, which for type 5 calls
+0x158a00 (driver operation 0x4e24) and for type 8 takes a 64-byte context from
+bag+0x4c0, or makes one with 0xf4294, and calls 0x1588e8 (operation 0x4e2e).
+
+Bit 28 is set by the worker at 0x12e738..0x12e744 when 0x1333cc(old bag, new length)
+is non-zero, which needs 0x125b78(flags) and, for this bag (handle field 0), a
+non-empty new secret. An empty secret leaves type 5: that is why the guest works
+without a passcode, and why the old-secret check passes.
+
+Fix: 0x12e740 `csel w9, w9, wzr, ne` -> `mov w9, wzr`. With it (first together with
+the diagnostics) change-secret returned 0; setting, changing and removing the passcode,
+lock/unlock and unlock after reboot worked. `deploy/sep_patch_sks.py` without options
+applies only this.
+
+Not determined: which part of type 8 fails in the VM (0xf4294 or operation 0x4e2e),
+and what the `e00002bc` of the earlier empty -> empty probe was.

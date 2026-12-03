@@ -35,8 +35,9 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
 
 ## What does not work
 
-- **Passcode** — cannot be set. The guest has no system keybag (`systembag.kb`) and
-  `keybagd` fails with `change-secret failed e00002ce` (see below).
+- **Passcode** — cannot be set on a stock guest (`keybagd`: `change-secret failed
+  e00002ce`). It works with one instruction changed in the guest's SEP firmware:
+  see [PASSCODE.md](PASSCODE.md).
 - **Keychain** — adds from `accountsd` fail with `-25293`.
 - **iCloud Keychain trust / Advanced Data Protection** — the CDP/Octagon daemon is absent.
 - **Frida on `accountsd` and `fairplayd`** — these cannot be instrumented on this guest.
@@ -45,18 +46,14 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
 
 - CloudKit, IDS and push delivery inside the guest.
 
-## Open: passcode / `e00002ce`
+## Passcode / `e00002ce`: resolved
 
-Static analysis of the kernel extension and of the SEP `sks` app (cleartext
-vphone600 firmware) shows:
+Cause: for a keybag with a passcode the SEP keystore (`sks`) selects a second kind
+of key derivation whose last step does not work in the VM, so change-secret
+(AppleKeyStore selector 15, `sks` command 7) returns -5, which the kext reports as
+`e00002ce`. With the firmware patched not to select it, setting, changing and removing
+the passcode, lock/unlock and unlock after reboot work (one guest tested, 2026-12-03).
 
-- the failing call is AppleKeyStore selector 15, which sends `sks` command 7;
-- `e00002ce` is the kext's translation of `sks` return code -5;
-- in the command 7 worker, 18 different checks end with -5.
-
-Which of the 18 fires is **not determined**. Two runtime tests in the guest decide it
-(`deploy/aks_sel15_probe.py`): dumping the arguments `keybagd` passes, and repeating
-the call once without the optional blob. The script has not been run yet. The
-full notes, with addresses and the table of the 18 checks, are in
-[SEP-PASSCODE-NOTES.md](SEP-PASSCODE-NOTES.md); `deploy/sep_split.py` and
-`deploy/sep_disasm.py` reproduce the disassembly they refer to.
+- How to apply and undo it: [PASSCODE.md](PASSCODE.md), `deploy/sep_patch_sks.py`.
+- How it was found, with addresses: [SEP-PASSCODE-NOTES.md](SEP-PASSCODE-NOTES.md).
+- The passcode is weaker than on a real device; see the warnings in PASSCODE.md.
