@@ -199,3 +199,157 @@ What it settles:
 
 Still possible: 0, 1, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17. Check 6 (old secret) is the
 first one that depends on what the handle lookup returned.
+
+---
+
+# Runtime result: raw secrets (2026-12-03)
+
+`aks_sel15_probe.py --raw-secrets 123456`: the call went out with old = (0, 0),
+new = 6 raw bytes, options = 0x0 and still returned 0xe00002ce.
+
+- The credential manager is not the cause: the failure is the same when the
+  secrets do not come from it.
+- With an empty old secret the old-secret check (6) can only fail for an internal
+  reason, not because of a mismatch.
+
+## What checks 6 and 8 do on an xART-based bag (static)
+
+- Check 6, 0x11832c -> 0x11a158 -> 0x11a234: derivation 0x14d2f8, then
+  0x158a00(slot = bag[392], key, len): builds {u32 slot, 32-byte key} and sends it to
+  another SEP service with 0x17676c(endpoint, 0x65, 0x4e24, 6, 0x24, buf); the reply
+  replaces the key. If bag flag bit 28 is set it uses 0xf1e5c instead, which returns -14
+  unless the global at 0x1890a0 has bit 0 set. Any failure here gives rc -22 inside,
+  0 from 0x11832c, and -5 from the worker.
+- Check 8, 0x125554 on the new bag (bit 14 copied from the old one) -> 0x11e160:
+  0x11e07c may allocate a slot (0x13f088) only when the new secret is non-empty and
+  0x1134a0() is true; then 0x11a234 again; then, if a slot was allocated,
+  0x1744d8(slot, …) and 0x13f718(slot, 1, …) must succeed.
+  With an empty new secret no slot is allocated and those calls are skipped.
+
+Not determined: which of the two (or of 0, 1, 7, 9, 10, 13..17) fails.
+
+## Next test
+
+`aks_sel15_probe.py --empty-new`: empty -> empty change, same call otherwise.
+rc 0 means the failure needs a non-empty new secret (slot allocation and the calls
+after it, i.e. check 8 or later secret-dependent steps); e00002ce again means it does
+not depend on the new secret (check 6 or the bag re-wrap/copy steps).
+
+---
+
+# Runtime result: empty -> empty (2026-12-03)
+
+`aks_sel15_probe.py --empty-new`: old = (0, 0), new = (0, 0), options = 0x0
+-> return 0xe00002bc after 3 ms.
+
+- e00002bc is the kext translation of sks rc -1 (table entry 37), not -5.
+- In the worker, rc -1 can come from: 0x1233f8 before the checks (those two calls ran
+  the same way in the raw-secrets run, which got past them), or from the commit step
+  after the new bag is complete: 0x12efb0 -> 0x12f4f0(owner = bag[952], handle = bag[940],
+  &new, &out, 1) -> 0x12f344. Reaching 0x12efb0 requires x26 != 0, i.e. all 18 checks passed.
+- Caveat: not proven that this e00002bc was produced by sks; the kext or its libaks stub
+  could also return a generic error for a (0, 0) new secret before sending anything.
+
+If the -1 is from the commit step:
+
+- with an empty new secret every check passes, including the old-secret check (6):
+  the -5 seen with a non-empty new secret therefore comes from a step that depends on
+  the new secret: check 8 (0x125554 -> 0x11e160: slot allocation 0x13f088 -> 0x13ec44,
+  then 0x1744d8 -> 0x17424c(1, …, 0x28, …, 0x28) and 0x13f718), or the secret-dependent
+  branches of 9/10 and 17;
+- the commit itself fails: 0x12f4f0 returns -1 when bag[940] == -1, or when
+  0x121a84 finds another bag with the same handle still in the list (0x189638) after
+  the old one was unlinked. Why that happens here is not determined (two bags,
+  persona.kb and usersession.kb, are loaded in this guest).
+
+Not determined: which secret-dependent call fails, and which SEP service it talks to.
+
+---
+
+# Slot functions read (2026-12-03)
+
+- 0x13ec44 (slot allocation, reached from 0x11e07c -> 0x13f088): 0x12d7b0() is the
+  number of slots and must be > 2; it walks the list of existing users of slots
+  (0x13e6bc), counts them by kind ([+92] = 1..4) and returns -28 when the quota for
+  the requested kind is used up; otherwise it picks a free index from the table at
+  0x17b158. Pure bookkeeping, no call to another service in the part read
+  (0x13ec44..0x13ee80).
+- 0x1744d8(slot, in, 0x20, &rc, out, 0x20) -> 0x17424c(1, …, 0x28, …, 0x28):
+  on first use it looks up the SEP service with the four-character name
+  0x70617373 = "pass" (0x1765dc), maps a 0x4000-byte shared buffer and sends a first
+  message (0x174a04(2, …)); any failure there ends at 0x1744a0. Then it copies the
+  request into the shared buffer and sends command 3 with {op, length}
+  (0x174a04(3, …)), checking that the reply echoes op and length.
+  The firmware has an app named "pass_ocelot" (deploy/sep_split.py output).
+
+So with a non-empty new secret on this xART-based bag, check 8 asks the "pass"
+service to create an entry for the allocated slot, 0x28 bytes in and out, and then
+calls 0x13f718(slot, 1, …). With an empty secret none of this runs.
+
+Reading (inference, not observed): the -5 is check 8 failing because the "pass"
+service does not complete that request in the VM. Not verified: whether the lookup,
+the first message or command 3 is what fails, and what pass_ocelot needs underneath.
+
+---
+
+# pass_ocelot read (2026-12-03)
+
+`deploy/sep_disasm.py apps/pass_ocelot.macho` (vm base 0xec000, __text 0xec8f0, 0x4e24 bytes).
+
+- Entry 0xf1574 registers the service "pass" (0xf19d4(0x70617373)), runs the start-up
+  init 0xedb30 (a property query, 0xf17d4(…, 0x43a5, …), whose result must be <= 3 or
+  the app aborts) and installs three handlers: (0xfe00, 2) -> 0xee97c,
+  (0xfe00, 3) -> 0xeea68, (0x68, …) -> 0xef5d8. Its service table also names
+  "pdri", "pdre", " sks" and "SEPD".
+- Handler 2 (0xee97c) maps the 0x4000-byte shared buffer sent by sks; it aborts if
+  it is called a second time.
+- Handler 3 (0xeea68) dispatches on the op byte, 0..8, and checks the request length
+  per op (0x28 for ops 0, 1, 8; 0x6c for 4, 5; 0x10 for 3, 6; 0xc and 0x4 for others).
+- Op 1 (what sks sends for a new non-empty secret): {u32 slot, 32 bytes} ->
+  0xf04f0(slot, 10, data) builds a 0x24-byte request {u16 slot, u8 10, 32 bytes, u16 0}
+  and sends it with 0xee0bc(0x15ff8, …) -> 0xee1dc -> 0xf19a4(endpoint, 0x65, 0x15ff8, 6,
+  len, buf): the same driver-call primitive sks uses for 0x158a00. The 0x20-byte reply
+  goes back to sks with status 0.
+- Error handling differs by op: op 0 turns a failure into a reply status (-5 or -8);
+  op 1 does not: if 0xf04f0 fails the handler goes to 0xf16ec (abort).
+
+What this changes: the earlier reading ("pass does not complete the request") is
+not established. If op 1 reached pass_ocelot and the driver call failed, the app
+would abort instead of answering, and nothing like a SEP crash has been seen in the
+guest. So either the driver call succeeds, or the request never reaches the handler.
+Still open inside check 8: the "pass" lookup / first message in sks (0x17424c ->
+0x1744a0), the slot allocation result (0x13f088 with flag bit 9), and the calls
+after the reply (0x13f718, 0x11a3cc).
+
+---
+
+# Rest of check 8 read (2026-12-03)
+
+Order of the slot-related calls in 0x11e160 when the new secret is non-empty and a
+slot was allocated:
+
+1. 0x1744d8 -> 0x17424c: "pass" op 1 (create). sks side: lookup of "pass", shared
+   buffer, message 2 (init, once), message 3 with {1, op, length}; the reply must echo
+   op and length and carry flag 1 (0x174408..0x174414). 0x174a04 is only the message
+   send/receive wrapper (0x1763fc / 0x1763dc on the handle stored at 0x188eb0).
+2. 0x13f718(slot, 1, …): 0x123774(slot) must be true (slot < 0x12d7b0()), else
+   e007c00a; then 0x13f7a4 adds an in-memory record for the slot. For kind 1 with the
+   all-zero UUID passed here (0x17b178) the record is not marked persistent, so the
+   slot table is NOT written to storage (0x13e97c -> 0xeda68(0xa, …) is skipped).
+3. 0x11a3cc: finds the slot again (0x13f348, -36 if missing), then, unless a cached
+   value exists (0x140400), calls 0x17417c(slot, in, 0x20, &rc, out, 0x20, &flag):
+   a second "pass" request that uses the entry just created. A transport failure gives
+   -10; a non-zero status from pass is returned as is.
+
+In pass_ocelot the first use of an entry is one of the ops whose failures come back
+as a status (op 0: -5 or -8) instead of an abort.
+
+Reading (inference): the most consistent sequence is create (op 1) answering without
+an abort, then the first use of the new entry failing with a status, which 0x11e160
+returns, 0x125554 passes on, and the worker turns into rc -5. This fits AA.gl never
+changing (nothing in this path writes the slot table for this kind) and the absence of
+any SEP crash. Not verified, and not verifiable from the AP side: the status pass
+returns and what the driver behind command 0x15ff8 does in the VM.
+
+Static analysis stops here: every remaining question is about the behaviour of the
+SEP driver endpoint under pass_ocelot, which is outside the firmware apps.
