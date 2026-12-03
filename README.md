@@ -103,3 +103,7 @@ identifiers in clear text. They are git-ignored: do not commit or share them.
 This project builds on [vphone-cli](https://github.com/Lakr233/vphone-cli) by
 [Lakr233](https://github.com/Lakr233) — the Virtualization.framework guest that
 hosts the in-VM Apple ID / iCloud sign-in flow.
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Giordano Sconti.
