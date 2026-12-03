@@ -79,6 +79,14 @@ launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
 Then in the guest: **Settings → Sign in** with an Apple ID and password. What a good
 run looks like in the two logs is in [RUNBOOK.md §2](docs/RUNBOOK.md#2-sign-in).
 
+## Passcode
+
+A stock vphone-cli guest cannot set a passcode (`change-secret failed e00002ce`).
+One changed instruction in the guest's SEP firmware makes it work:
+`deploy/sep_patch_sks.py` patches your own copy of the firmware, and
+[docs/PASSCODE.md](docs/PASSCODE.md) has the steps, the way back and the warnings.
+No firmware is distributed here, and the passcode is weaker than on a real iPhone.
+
 ## Layout
 
 | Path | Role |
