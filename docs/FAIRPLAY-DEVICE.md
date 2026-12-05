@@ -6,10 +6,10 @@ vphone-cli already contains the driver for it. vphone-cli does not ask for the d
 so in the guest the driver has nothing to attach to. This note records what was found
 and a small, opt-in change to vphone-cli that asks for it.
 
-**Status (2026-12-06): the patched vphone-cli builds, is signed and passes
-`host preflight`. A VM has not yet been started with the device requested**, so nothing
-is known yet about how it behaves. Everything under "What was found" was read or
-measured; everything under "What is not known" is open.
+**Status (2026-12-06): with the change, the VM starts and the guest driver attaches
+to the device.** No guest process has opened it yet, so what the Mac answers is still
+unknown. Everything under "What was found" was read or measured; everything under
+"What is not known" is open.
 
 ## Why it matters here
 
@@ -122,6 +122,23 @@ What to look at:
 4. with the iPhone bridge **not** running, whether `akd` still reports that ADI is not
    provisioned (`AKUnderlyingADIErrors -45017`), and whether `fairplayd` stays up.
 
+## First run (2026-12-06)
+
+VM `labphone-jb` (vphone-cli 2.19.0 with both patches), started with
+`VPHONE_FAIRPLAY=1`. The VM booted to the lock screen as usual. In the guest,
+`ioreg -l -w0 | grep -i -B2 -A12 fairplay` now shows:
+
+- a new PCI function with an `AppleVirtIOPCITransport` whose personality comes from
+  `com.apple.driver.AvpFairPlayDriver`;
+- under it, `AvpFairPlayDriver` — `registered, matched, active`,
+  `IOVirtIOPrimaryMatch = 0x1a08106b`, `IOUserClientClass = AvpFairPlayUserClient`;
+- in `IOKitDiagnostics`: `AvpFairPlayDriver = 1`, `AvpFairPlayTransaction = 3`,
+  `AvpFairPlayUserClient = 0`.
+
+So Virtualization accepts the device on `vresearch101` and the guest driver binds to
+it. The user-client count of 0 means nothing in the guest had opened the driver at
+that moment (guest still locked, just booted): no request had gone to the Mac yet.
+
 ## If the build from Terminal never ends
 
 Seen with vphone-cli 2.19.0 built with `xcodebuild` from a Terminal window: the build
@@ -153,8 +170,8 @@ Not tried: building from the Xcode app, where there is no terminal to be stopped
 
 ## What is not known
 
-- Whether the VM process accepts the device on this platform (`vresearch101`), or wants
-  something else with it.
+- Which guest process opens the driver and when (`fairplayd`, `akd`, or neither on
+  this platform).
 - What the Mac answers. The host device passes requests on to a service that was not
   looked at; it may not answer an iOS guest.
 - What identity results. It would be whatever the Mac gives to one of its own VMs, not
