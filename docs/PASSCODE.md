@@ -16,15 +16,19 @@ No firmware is distributed here. You patch the copy that is already in your own 
   ordinary key derivation only. The patched path does not use the stronger derivation
   a real device selects for a passcode, and nothing was done to check what limits
   repeated guesses. Do not treat the guest as a secured device.
+- **SSH and Frida stop coming up by themselves.** With a passcode the guest's data
+  volume stays locked from boot until the first unlock, and the services of the
+  package environment (the SSH server, `frida-server`) are not started. They have to
+  be loaded by hand after each reboot: see [After every reboot](#after-every-reboot).
 - **One build only.** The script was written against cloudOS 26.4 (23E5207q),
   `sep-firmware.vphone600.RELEASE`, payload SHA-256
   `06f744c97138a779d305b116b1b67284119607d9f1d52ac50eb66977a4a3f889`. It checks the
   input and refuses anything else.
 - Tested on one guest: vphone-cli 2.19.0, variant `jb`, iOS 27.2 userland. Setting,
   changing and removing the passcode, locking and unlocking, and unlocking after a
-  reboot worked there. That test used a build with the same fix plus the diagnostic
-  changes of the investigation; the fix-only build the script makes by default
-  differs from it only in the error codes of failed attempts.
+  reboot worked there with a build that had the same fix plus the diagnostic changes
+  of the investigation. The fix-only build the script makes by default was installed
+  afterwards and boots and unlocks.
 
 ## What changes
 
@@ -85,6 +89,40 @@ the real filesystem is under `/rootfs`.
 5. **Reboot the VM** and set a passcode in Settings.
 
 `deploy/diag/` is git-ignored: the firmware copies stay out of the repository.
+
+## After every reboot
+
+Once a passcode is set, the guest boots with its user data volume locked (the console
+log shows `disk1s7 apfs is now LOCKED`) and unlocks it when the passcode is entered.
+The package environment lives on that volume, so its launch daemons are not running
+after a reboot: port 22 and the Frida port stay closed even with the guest at the
+Home Screen.
+
+Unlock the guest, then load them through the VM's control socket, which needs neither
+SSH nor an API token:
+
+```bash
+SOCK=<vphone library>/machines/<vm>/vphone.sock
+
+# 1. where the package environment is (read-only); note "jbroot" in the reply
+printf '%s\n' '{"t":"rpc","method":"bootstrap.inspect","params":{}}' | nc -U "$SOCK"
+
+# 2. load its launch daemons
+JB=<jbroot from step 1>
+printf '%s\n' "{\"t\":\"rpc\",\"method\":\"services.load\",\"params\":{\"paths\":[\"$JB/Library/LaunchDaemons\"]}}" | nc -U "$SOCK"
+
+# 3. check
+nc -z -w3 192.168.64.10 22 && echo "ssh OK"
+nc -z -w3 192.168.64.10 27042 && echo "frida OK"
+```
+
+Step 2 may answer `"ok":false` with `launchd rejected 1 path(s)` naming
+`com.apple.atrun.plist` and `Service is disabled`. That one service is disabled on
+purpose; the others in the folder are loaded all the same.
+
+`bootstrap.inspect` and `services.load` are methods of vphone-cli's guest daemon
+(see its `Research/vphoned_http_api.md`). After this, the start order of the
+[runbook](RUNBOOK.md) applies as usual.
 
 ## Going back
 
