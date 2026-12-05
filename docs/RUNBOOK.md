@@ -127,7 +127,27 @@ strings after the path that is already there, then unload and load the daemon ag
 (Keep your own first `<string>`; the path above is an example.) This exposes Frida
 to the guest's virtual network, which only the Mac is on.
 
-On a guest with a passcode the daemons are not started at boot at all: see
+**Guest with a passcode.** The daemons are not started at boot at all, because they
+live on the user data volume, which stays locked until the passcode is entered. After
+every reboot, unlock the guest and load them through the VM's control socket
+*(Mac; needs neither SSH nor a token)*:
+
+```bash
+SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-jb/vphone.sock   # <library>/machines/<vm>/vphone.sock
+
+JB=$(printf '%s\n' '{"t":"rpc","method":"bootstrap.inspect","params":{}}' | nc -U "$SOCK" \
+     | grep -o '"jbroot":"[^"]*"' | cut -d'"' -f4)
+echo "jbroot: $JB"
+
+printf '%s\n' "{\"t\":\"rpc\",\"method\":\"services.load\",\"params\":{\"paths\":[\"$JB/Library/LaunchDaemons\"]}}" | nc -U "$SOCK"
+
+nc -z -w3 192.168.64.10 22 && echo "ssh OK"
+nc -z -w3 192.168.64.10 27042 && echo "guest frida OK"
+```
+
+If `jbroot:` comes out empty, run the first `printf … | nc -U "$SOCK"` alone and copy
+the path from its reply. A reply `"ok":false` naming only `com.apple.atrun.plist`
+(`Service is disabled`) is expected: the other daemons are loaded. Details in
 [PASSCODE.md](PASSCODE.md#after-every-reboot).
 
 Manual start, if the daemon is not available:
