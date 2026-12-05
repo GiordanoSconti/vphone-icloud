@@ -120,6 +120,9 @@ Step 2 may answer `"ok":false` with `launchd rejected 1 path(s)` naming
 `com.apple.atrun.plist` and `Service is disabled`. That one service is disabled on
 purpose; the others in the folder are loaded all the same.
 
+If SSH answers and the Frida port does not, `frida-server` is running but bound to the
+loopback address: its plist needs `-l 0.0.0.0`, see [runbook 1.4](RUNBOOK.md#14-guest-frida-server).
+
 `bootstrap.inspect` and `services.load` are methods of vphone-cli's guest daemon
 (see its `Research/vphoned_http_api.md`). After this, the start order of the
 [runbook](RUNBOOK.md) applies as usual.

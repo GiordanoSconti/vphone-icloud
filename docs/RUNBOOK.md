@@ -109,6 +109,27 @@ launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
 launchctl list | grep -i frida
 ```
 
+The daemon is reachable from the Mac only if it listens on all interfaces. A stock
+`re.frida.server.plist` starts `frida-server` without `-l`, which binds to the guest's
+loopback address: the process runs, `launchctl list` shows it, and port 27042 is
+closed from the Mac. Add the option to `ProgramArguments` in the plist, as two separate
+strings after the path that is already there, then unload and load the daemon again:
+
+```xml
+<key>ProgramArguments</key>
+<array>
+	<string>/var/jb/usr/sbin/frida-server</string>
+	<string>-l</string>
+	<string>0.0.0.0</string>
+</array>
+```
+
+(Keep your own first `<string>`; the path above is an example.) This exposes Frida
+to the guest's virtual network, which only the Mac is on.
+
+On a guest with a passcode the daemons are not started at boot at all: see
+[PASSCODE.md](PASSCODE.md#after-every-reboot).
+
 Manual start, if the daemon is not available:
 
 ```bash
@@ -265,8 +286,8 @@ grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/si
 
 ## 6. Known limits
 
-- No passcode can be set: the guest has no system keybag (`systembag.kb`);
-  `keybagd` fails with `change-secret failed e00002ce`.
+- No passcode can be set on a stock guest (`keybagd`: `change-secret failed e00002ce`);
+  it needs the SEP firmware change described in [PASSCODE.md](PASSCODE.md).
 - Keychain adds from `accountsd` fail with `-25293`.
 - The CDP/Octagon daemon is absent, so iCloud Keychain trust and Advanced Data
   Protection are not available.
@@ -277,3 +298,66 @@ grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/si
 Files in `deploy/diag/` contain session tokens, the phone's push token and
 account identifiers in clear text. They are git-ignored: do not commit or
 share them, and delete them when no longer needed.
+
+## 8. Declaring model / iOS version (ProductType, ProductVersion, BuildVersion)
+
+Like the IMEI PoC, the declared device model and iOS version are opt-in snapshot
+fields served by `deploy/anisette_frida_agent.py`. Two layers:
+
+- **AuthKit / GrandSlam** — the `<model> <iPhone OS;ver;build>` prefix of
+  `X-MMe-Client-Info` (and `-[AKDevice serverFriendlyDescription]`). Rewritten
+  from `--product-type` / `--os-version` / `--build-version`; untouched fields
+  keep the real phone's values.
+- **App Store / iTunes** — `MGCopyAnswer` keys (`ProductType`, `ProductVersion`,
+  `BuildVersion`, `ModelNumber`, `HWModelStr`, `DeviceClass`). The store daemons
+  (`itunesstored`, `storekitd`) read these, so the agent must be injected there
+  too — pass them to `--process`.
+
+Rebuild the agent on the **Mac** after pulling these changes (the bundle is
+checked against `deploy/_agent.js`):
+
+    cd deploy/agent-src && npm install && npm run build
+
+Run, declaring e.g. an iPhone 15 Pro on iOS 18.1:
+
+    PYTHON=... deploy/anisette_frida_agent.py \
+      --host 192.168.64.10:27042 \
+      --process akd,itunesstored,storekitd \
+      --bridge http://127.0.0.1:6972 \
+      --product-type iPhone16,1 --os-version 18.1 --build-version 22B83 \
+      --model-number MTV03 --hw-model D83AP --device-class iPhone
+
+Notes:
+- Use a **real** `(model, iOS, build)` combination; a mismatched build is an easy
+  tell. `MGCopyAnswer` values must be self-consistent (ModelNumber/HWModelStr of
+  the same device).
+- `MGCopyAnswer` is read **at daemon launch** and cached. If a store daemon was
+  already running when the agent attached, kill it so it respawns and re-reads MG
+  with the hook in place.
+- Coherence with anisette: MD/MD-M are minted on the real phone and bound to its
+  identity. Declaring a model/version far from the minting device may be rejected
+  or flagged by GrandSlam; keep them consistent, or mint on a matching device.
+
+### 8.1 Identity override + spawn-gating
+
+Further opt-in snapshot fields (empty = passthrough):
+
+- `SPOOF_DEVICE_ID` → `deviceId` / `X-Mme-Device-Id` / `uniqueDeviceIdentifier`.
+- `SPOOF_SERIAL` → `serialNumber` / `X-Apple-I-SRL-NO`.
+
+By default `deviceId` and serial are copied from the real phone, so the guest's
+`postdata` updates the **phone's** device record (collision). Set distinct
+values to make the guest register as its own device.
+
+`SPOOF_SPAWN_GATE=itunesstored,storekitd` catches those daemons at launch via
+Frida spawn-gating, so the `MGCopyAnswer` override lands before libMobileGestalt
+caches its answers (attaching to an already-running daemon misses them). Every
+spawn is resumed immediately, but spawn-gating briefly gates *all* new processes
+on the guest — use on the research VM only.
+
+Where the device-list IMEI/serial come from: akd reads `-[AKDevice
+internationalMobileEquipmentIdentity]` / `serialNumber` and submits them as the
+`imei` / `sn` keys in the `GsService2/postdata` body (event `liveness`), which
+GrandSlam stores on the device record with no server-side verification. Model /
+iOS version are NOT in postdata — accountsd registers those from MobileGestalt
+directly, and accountsd is not Frida-instrumentable here.

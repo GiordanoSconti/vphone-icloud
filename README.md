@@ -66,7 +66,8 @@ dotnet ./AnisetteMiddleware.dll --headless
 # 3. Host mint bridge (:6972 -> middleware :6971) — leave running
 ./deploy/run_bridge.sh
 
-# 4. Guest frida-server (guest, over SSH; does not survive a VM reboot otherwise)
+# 4. Guest frida-server (guest, over SSH; does not survive a VM reboot otherwise).
+#    Its plist must pass `-l 0.0.0.0`, or the Mac cannot reach it: runbook 1.4
 launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
 
 # 5. akd agent: anisette + push token — leave running
