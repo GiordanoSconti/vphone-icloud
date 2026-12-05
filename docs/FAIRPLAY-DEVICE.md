@@ -6,8 +6,10 @@ vphone-cli already contains the driver for it. vphone-cli does not ask for the d
 so in the guest the driver has nothing to attach to. This note records what was found
 and a small, opt-in change to vphone-cli that asks for it.
 
-**Status: the change is written and not yet built or run.** Everything under
-"What was found" was read or measured; everything under "What is not known" is open.
+**Status (2026-12-06): the patched vphone-cli builds, is signed and passes
+`host preflight`. A VM has not yet been started with the device requested**, so nothing
+is known yet about how it behaves. Everything under "What was found" was read or
+measured; everything under "What is not known" is open.
 
 ## Why it matters here
 
@@ -93,12 +95,24 @@ patch -p1 < <this repository>/host/vphone-cli-fairplay-device.patch
 
 Build and authorise the build as vphone-cli's own guide says
 (`Documents/en/get-started/host-setup.md`, "Build from source"; the allowlist step has
-to be repeated after every build). Then, **after backing up the VM with the VM shut
-down**, start it from Terminal so the variable reaches the VM process:
+to be repeated after every build). If the build never ends, see the next section.
 
 ```bash
-VPHONE_FAIRPLAY=1 <bundle>/Contents/MacOS/vphone-cli vm launch <vm>
+bundle=.build/XcodeBundle/Build/Products/Debug/VPhone.bundle
+sudo "$bundle/Contents/MacOS/vphone-escalator" allow "$bundle/Contents/MacOS/vphone-vm"
+"$bundle/Contents/MacOS/vphone-cli" host preflight   # "Host preflight passed: vphone-vm can launch"
 ```
+
+Then, **after backing up the VM with the VM shut down**, start it from Terminal so the
+variable reaches the VM process:
+
+```bash
+VPHONE_FAIRPLAY=1 "$bundle/Contents/MacOS/vphone-cli" vm launch <vm>
+```
+
+If the VMs are not in the default place (`~/.vphone/machines`), add
+`VPHONE_LIBRARY_ROOT`. It must be the folder that directly contains the VM folders
+(`…/machines`), not its parent; otherwise the command answers `VM '<vm>' not found`.
 
 What to look at:
 
@@ -107,6 +121,35 @@ What to look at:
 3. in the guest, whether `ioreg` now shows `AvpFairPlayDriver` attached;
 4. with the iPhone bridge **not** running, whether `akd` still reports that ADI is not
    provisioned (`AKUnderlyingADIErrors -45017`), and whether `fairplayd` stays up.
+
+## If the build from Terminal never ends
+
+Seen with vphone-cli 2.19.0 built with `xcodebuild` from a Terminal window: the build
+prints its nested `** BUILD SUCCEEDED **` lines and then sits for hours. The bundle is
+left incomplete: `Contents/Resources/Licenses/packages/manifest.tsv` is empty,
+`libswiftCompatibilitySpan.vphone.dylib` is missing and nothing is signed, so
+`host preflight` says that `vphone-vm` "is missing required virtualization
+entitlements".
+
+Cause: `scripts/stage-package-notices.zsh`, run near the end of bundle staging, reads
+file lists with `read -d ''`. For that form of `read`, zsh changes the terminal modes
+of `/dev/tty` even though it is reading from a pipe. Under `xcodebuild` the script is a
+background job of the terminal, so that call stops it with `SIGTTOU` and nothing
+resumes it. `ps` shows the script and one child in state `T` with 0% CPU; `sample`
+shows it in `bin_read` → `settyinfo` → `tcsetattr`. Run by hand, the script is in the
+foreground and finishes normally.
+
+Fix: [`host/vphone-cli-notices-sigttou.patch`](../host/vphone-cli-notices-sigttou.patch)
+makes the script ignore that signal (one line, `trap '' TTOU TTIN`). With it the build
+completed and `host preflight` passed. It is independent of the FairPlay change.
+
+```bash
+cd <vphone-cli 2.19.0 sources>
+patch -p1 < <this repository>/host/vphone-cli-notices-sigttou.patch
+pkill -KILL -f stage-package-notices   # stopped copies from earlier attempts
+```
+
+Not tried: building from the Xcode app, where there is no terminal to be stopped by.
 
 ## What is not known
 

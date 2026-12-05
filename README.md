@@ -99,7 +99,8 @@ No firmware is distributed here, and the passcode is weaker than on a real iPhon
 | `deploy/sep_patch_sks.py` | Patches the guest's SEP firmware so a passcode can be set (see `docs/PASSCODE.md`) |
 | `deploy/sep_split.py`, `sep_disasm.py`, `aks_sel15_probe.py` | Passcode investigation: split and disassemble the SEP firmware, probe `keybagd` (see `docs/SEP-PASSCODE-NOTES.md`) |
 | `deploy/diag/` | Captured logs, git-ignored |
-| `host/vphone-cli-fairplay-device.patch`, `docs/FAIRPLAY-DEVICE.md` | Research: asking Virtualization for its FairPlay/ADI device (opt-in vphone-cli change, not yet tested) |
+| `host/vphone-cli-fairplay-device.patch`, `docs/FAIRPLAY-DEVICE.md` | Research: asking Virtualization for its FairPlay/ADI device (opt-in vphone-cli change; builds, not yet run) |
+| `host/vphone-cli-notices-sigttou.patch` | Fix for a vphone-cli 2.19.0 build that never ends when started from Terminal (see `docs/FAIRPLAY-DEVICE.md`) |
 | `docs/` | Runbook, status, architecture notes |
 | `guest/` | Earlier tweak-based approach (AnisetteRemote.tweak, TweakLoader). Not used any more |
 

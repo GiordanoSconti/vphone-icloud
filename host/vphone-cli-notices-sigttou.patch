@@ -1,0 +1,13 @@
+--- a/scripts/stage-package-notices.zsh
++++ b/scripts/stage-package-notices.zsh
+@@ -1,6 +1,10 @@
+ #!/bin/zsh
+ # vphone-tier: build
+ set -euo pipefail
++# Local change: `read -d` makes zsh set terminal modes on /dev/tty. Under
++# xcodebuild started from a terminal this script is a background job, so that
++# call stops it with SIGTTOU and the build never ends. Ignore the signal.
++trap '' TTOU TTIN
+ 
+ destination=${2:-}
+ if [[ ${1:-} == --check ]]; then
