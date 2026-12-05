@@ -1,0 +1,17 @@
+--- a/VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
++++ b/VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
+@@ -182,6 +182,14 @@
+         platform.auxiliaryStorage = auxStorage
+         platform.hardwareModel = hwModel
+ 
++        // Experiment (local change, not upstream): ask Virtualization for its
++        // paravirtual FairPlay device, the one the guest's AvpFairPlayDriver
++        // matches. Off unless VPHONE_FAIRPLAY=1 is in the environment.
++        if ProcessInfo.processInfo.environment["VPHONE_FAIRPLAY"] == "1" {
++            Dynamic(platform)._setFairPlayEnabled(true)
++            print("[vphone] FairPlay device requested (VPHONE_FAIRPLAY=1)")
++        }
++
+         // No boot-args are set here. The guest's come from the iBEC/LLB patch
+         // (IBootPatcher.bootArgs and extraBootArgs), applied by `cfw install`:
+         // the research iBoot reads its own NVRAM banks in this file, not the
