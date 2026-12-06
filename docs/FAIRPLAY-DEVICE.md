@@ -6,10 +6,14 @@ vphone-cli already contains the driver for it. vphone-cli does not ask for the d
 so in the guest the driver has nothing to attach to. This note records what was found
 and a small, opt-in change to vphone-cli that asks for it.
 
-**Status (2026-12-06): with the change, the VM starts and the guest driver attaches
-to the device.** No guest process has opened it yet, so what the Mac answers is still
-unknown. Everything under "What was found" was read or measured; everything under
-"What is not known" is open.
+**Status (2026-12-06): the device works as a transport, and Apple's server does not
+accept the result.** With the change, and with `adid` turned back on in the guest,
+`adid` opens the device and `akd` builds requests with locally produced Anisette
+headers, without the iPhone bridge. The server answers the sign-in request with
+`hsc 440` / `ec -3000076` and no description, both on a guest that still held an
+account and on a clean first sign-in. The bridged flow of this project remains the one
+that signs in. Everything under "What was found" was read or measured; everything
+under "What is not known" is open.
 
 ## Why it matters here
 
@@ -141,6 +145,106 @@ So Virtualization accepts the device on `vresearch101` and the guest driver bind
 it. The user-client count of 0 means nothing in the guest had opened the driver at
 that moment (guest still locked, just booted): no request had gone to the Mac yet.
 
+## Why nothing used the device at first: vphone-cli's service profile
+
+After the first run `AvpFairPlayUserClient` stayed at 0 and `akd` kept failing with
+`AKUnderlyingADIErrors -45017` half a millisecond after opening its connection to
+`com.apple.adid`. `adid` logged nothing and `launchctl print system/com.apple.adid`
+answered `Could not find service`.
+
+- Six guest programs contain the user-client name and the entitlement
+  `AvpFairPlayUserClient.access`: `adid`, `absd`, `fairplayd.H2`,
+  `fairplaydeviceidentityd`, `appleaccountd`, `lskdd`. They also read
+  `kern.hv_vmm_present`, which is 1 in this guest (vphone-cli's concealment of that
+  value is off in the `standard` preset).
+- `adid` and `absd` were not loaded because vphone-cli's `trimmed` **service profile**
+  disables them, with about 135 other launchd jobs
+  (`VPhoneDaemon/Daemon/GuestServiceProfile.swift`,
+  `Research/Guest/service_trimming.md`). The same list has `cdpd`,
+  `identityservicesd`, `imagent`, `appstored`, `itunesstored`, `itunescloudd`,
+  the Find My daemons, `familycircled`, `syncdefaultsd`, `followupd` and
+  `appleidsetupd`: relevant to the iCloud items listed as open in
+  [STATUS.md](STATUS.md), and not yet re-tested with them on.
+
+Read the profile (read-only), then turn the two jobs back on and reboot:
+
+```bash
+printf '%s\n' '{"t":"rpc","method":"services.profile","params":{}}' | nc -U "$SOCK"
+ssh root@192.168.64.10 "launchctl enable system/com.apple.adid; launchctl enable system/com.apple.absd"
+```
+
+`launchctl disable` on the same labels undoes it.
+
+## Second run, `adid` enabled (2026-12-06)
+
+Same VM, `VPHONE_FAIRPLAY=1`, iPhone bridge and agents **not** running, guest already
+holding an account from an earlier bridged sign-in. After a sign-in attempt in Settings:
+
+- `adid`: `state = running`, `runs = 1`, never exited.
+- `AvpFairPlayUserClient = 2`: two guest processes have the device open.
+- `-45017` no longer appears in the guest log. `akd` logs
+  `Remote Anisette service returned Attestation data`, `Has proxied anisette data: NO`
+  and `Successfully generated authentication parameters... generating SRP context!`.
+- The server refuses: `SRP authentication with server failed`
+  (`com.apple.AppleIDAuthSupport Code=2`), `Passwordless auth failed` with
+  `AKAuthenticationServerError Code=-3000076`, and `HTTP status code: 440` on other
+  requests. The status text is `<private>` in the log.
+- Also logged: `Invalid state found, sending no BAA headers`.
+
+Not seen in this capture: a provisioning exchange (it may have happened before the
+capture started), and the Anisette values themselves (redacted).
+
+## What the server answers (2026-12-06)
+
+Traced in `akd` with `deploy/trace_services.sh --procs akd` (no bridge):
+
+- `GET https://gsa.apple.com/grandslam/GsService2/fetchAuthMode` → **440**. This
+  request comes before any password or token, so the refusal is not about the account.
+- `POST …/GsService2` → 200 with a status dictionary `hsc 440`, `ec -3000076`,
+  `em "Error Description not available"`.
+- The Anisette headers are produced and set on the request: `X-Apple-I-MD` (40
+  characters), `X-Apple-I-MD-M` (80), `X-Apple-I-MD-RINFO` (8). They are added after
+  the task is created; the tracer logs them as `set <name> len=<n>`, never the values.
+- No `MidService` (provisioning) request was seen from `akd` in these captures.
+
+So the values exist and the server declines requests that carry them. It gives no
+reason. This note stops here on that question: the guest is not made to present
+itself as anything other than what it is.
+
+## Clean first sign-in: same refusal (2026-12-06)
+
+The run above was not clean: the guest still held an account from a bridged sign-in,
+and its requests carried `X-Apple-I-AppleID`, `X-Apple-HB-Token` and
+`X-Apple-I-ReAuth`. It was repeated on a copy of the VM after signing out of the
+account in the guest (through the bridge), setting the guest's `adi.pb` aside, with
+only `adid` and `absd` re-enabled, the device on, and no bridge or agent:
+
+- `GET …/GsService2/lookup/v2/…` → 200.
+- `POST …/GsService2` with `X-Apple-I-MD` (40), `X-Apple-I-MD-M` (80),
+  `X-Apple-I-MD-RINFO` (8), `X-Mme-Device-Id`, `X-MMe-Client-Info`, and none of the
+  three left-over headers → 200 with `hsc 440`, `ec -3000076`,
+  `em "Error Description not available"`.
+- No `MidService` request.
+
+So the refusal does not depend on the earlier session. One factor was not removed:
+the guest's device identifier and serial were the same as in the bridged sign-ins.
+Only a VM that never signed in would rule that out.
+
+## Warning: SEP keystore timeouts with the device on (2026-12-06)
+
+After more guest daemons were turned back on (the App Store daemons, `cdpd`,
+`followupd`, `appleidsetupd`, the identity, Find My, Home and sync daemons) and the
+removed system apps were restored, a boot **with** `VPHONE_FAIRPLAY=1` printed
+`"AppleSEPKeyStore": sks timeout strike 0…6`, the passcode could not be entered, and
+after about eight minutes the guest kernel panicked (backtrace: `AKSAnalytics` →
+`AppleSEPKeyStore` → `AppleSEPManager`). The next boot of the same VM **without** the
+variable was normal and the passcode worked.
+
+The earlier boots with the device on and only `adid`/`absd` re-enabled did not show
+this. Which daemon, together with the device, stalls the SEP keystore is not known.
+Since Apple's server refuses the result of this path anyway, the device is best left
+off (do not set `VPHONE_FAIRPLAY`).
+
 ## If the build from Terminal never ends
 
 Seen with vphone-cli 2.19.0 built with `xcodebuild` from a Terminal window: the build
@@ -176,12 +280,11 @@ Not tried: building from the Xcode app, where there is no terminal to be stopped
 
 - Which guest process opens the driver and when (`fairplayd`, `akd`, or neither on
   this platform).
-- What the Mac answers. The host device passes requests on to a service that was not
-  looked at; it may not answer an iOS guest.
-- What identity results. It would be whatever the Mac gives to one of its own VMs, not
-  an iPhone's, and Apple's servers may not accept it from an iOS guest. If they refuse,
-  that is the answer; this project does not try to make a guest pass for a device it
-  is not.
+- Why the server refuses (no description in its answer), and whether the identity
+  `adid` gets through the device is the Mac's VM identity or something else.
+- Whether `fairplayd` behaves differently for Media & Purchases with the device
+  present; only the sign-in path was traced.
+- Whether the bridged sign-in still works with `adid` enabled in the guest.
 - What the third user-client method is.
 
 ## Out of scope
