@@ -207,15 +207,41 @@ function installHooks() {
     });
 
   const BAA = 'AKBAAAttestationData';
+  // AKBAAAttestationData is what akd hands to other processes (Settings,
+  // appleaccountd) for their own requests. It carries machineID, oneTimePassword
+  // and routingInfo as fields; on this guest akd leaves them empty, the client
+  // logs "Encountered incomplete Anisette info { M: (null), O: (null) }", sends its
+  // iCloud request without them and gets 401. Fill the fields from the snapshot
+  // wherever the object is built, read or encoded for XPC.
+  const fillBAA = (handle) => {
+    if (!SNAP || !SNAP.mdM || !SNAP.md || handle.isNull()) return;
+    try {
+      const o = new ObjC.Object(handle);
+      o.setMachineID_(nsstr(SNAP.mdM));
+      o.setOneTimePassword_(nsstr(SNAP.md));
+      o.setRoutingInfo_(uint64(String(parseInt(SNAP.mdRinfo, 10) || 0)));
+    } catch (e) { log('fillBAA err ' + e); }
+  };
   hook(BAA, 'updateFromAnisetteData:', 'void', [P, P, P], (orig, a) => {
     let use = a[2];
     if (SNAP && SNAP.mdM) { const made = makeAnisette(); if (made) use = made.handle; }
     orig(a[0], a[1], use);
+    fillBAA(a[0]);
+  });
+  let BAA_ENC = 0;
+  hook(BAA, 'encodeWithCoder:', 'void', [P, P, P], (orig, a) => {
+    fillBAA(a[0]);
+    if (++BAA_ENC <= 5) log('BAA encodeWithCoder: fields filled from snapshot');
+    orig(a[0], a[1], a[2]);
   });
   hook(BAA, 'allHeaders', P, [P, P], (orig, a) => {
+    fillBAA(a[0]);
     const h = orig(a[0], a[1]);
     if (SNAP && SNAP.mdM) {
       try {
+        // Still nil with the fields set (seen on a first sign-in after a
+        // sign-out, before fillBAA existed): serve the snapshot headers.
+        if (h.isNull()) { log('allHeaders: orig returned nil -> snapshot headers'); return headerDict().handle; }
         const d = new ObjC.Object(h);
         if (d && d.isKindOfClass_(ObjC.classes.NSDictionary)) {
           const m = ObjC.classes.NSMutableDictionary.dictionaryWithDictionary_(d);
