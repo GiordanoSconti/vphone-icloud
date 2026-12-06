@@ -62,7 +62,8 @@ function headerDict() {
 // Invoke an existing ObjC block pointer. Layout: isa,flags,reserved,invoke(@16).
 function callBlock(blockPtr, argTypes, args) {
   if (blockPtr.isNull()) return;
-  const invoke = blockPtr.add(2 * Process.pointerSize).readPointer();
+  // arm64e: the invoke pointer is signed; re-sign it for NativeFunction (was EXC_ARM_PAC_FAIL in akd).
+  const invoke = blockPtr.add(2 * Process.pointerSize).readPointer().strip().sign();
   const fn = new NativeFunction(invoke, 'void', ['pointer'].concat(argTypes));
   fn.apply(null, [blockPtr].concat(args));
 }
