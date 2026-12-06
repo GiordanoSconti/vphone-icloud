@@ -130,10 +130,11 @@ to the guest's virtual network, which only the Mac is on.
 **Guest with a passcode.** The daemons are not started at boot at all, because they
 live on the user data volume, which stays locked until the passcode is entered. After
 every reboot, unlock the guest and load them through the VM's control socket
-*(Mac; needs neither SSH nor a token)*:
+*(Mac; needs neither SSH nor a token)*.
+The socket is `<library>/machines/<vm>/vphone.sock`; the lab's path is used below.
 
 ```bash
-SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-jb/vphone.sock   # <library>/machines/<vm>/vphone.sock
+SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-jb/vphone.sock
 
 JB=$(printf '%s\n' '{"t":"rpc","method":"bootstrap.inspect","params":{}}' | nc -U "$SOCK" \
      | grep -o '"jbroot":"[^"]*"' | cut -d'"' -f4)

@@ -100,8 +100,10 @@ to be repeated after every build). If the build never ends, see the next section
 ```bash
 bundle=.build/XcodeBundle/Build/Products/Debug/VPhone.bundle
 sudo "$bundle/Contents/MacOS/vphone-escalator" allow "$bundle/Contents/MacOS/vphone-vm"
-"$bundle/Contents/MacOS/vphone-cli" host preflight   # "Host preflight passed: vphone-vm can launch"
+"$bundle/Contents/MacOS/vphone-cli" host preflight
 ```
+
+`host preflight` must answer `Host preflight passed: vphone-vm can launch`.
 
 Then, **after backing up the VM with the VM shut down**, start it from Terminal so the
 variable reaches the VM process:
@@ -163,8 +165,10 @@ completed and `host preflight` passed. It is independent of the FairPlay change.
 ```bash
 cd <vphone-cli 2.19.0 sources>
 patch -p1 < <this repository>/host/vphone-cli-notices-sigttou.patch
-pkill -KILL -f stage-package-notices   # stopped copies from earlier attempts
+pkill -KILL -f stage-package-notices
 ```
+
+The `pkill` removes the stopped copies left by earlier attempts.
 
 Not tried: building from the Xcode app, where there is no terminal to be stopped by.
 
