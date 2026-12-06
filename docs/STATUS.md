@@ -74,18 +74,146 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
   - `accountsd` opens an XPC connection to `com.apple.adid` itself (CoreADI is not
     loaded in it) and gets `-45061` back within a millisecond;
     `+[AMSAnisette _headersForRequest:account:type:]` returns nil. The sign-in
-    request to `auth.itunes.apple.com/auth/v1/native` goes out without Anisette.
+    request to `auth.itunes.apple.com/auth/v1/native` therefore lacks the type 2
+    headers. It does carry `X-Apple-I-MD` (40), `X-Apple-I-MD-M` (80) and
+    `X-Apple-I-MD-RINFO` (8), so the Apple ID Anisette is there; only the store's
+    own is missing.
   - `signSapSetup` is answered 500 and AMS reports "Mescal Session Failure: Context
     establishment failed during data exchange"; the sign-in request carries no
     Mescal signature either.
+  - The Mescal step in detail: the sign-in URL matches the bag's sign-SAP list,
+    `-[AMSMescalSession signData:bag:]` is asked to sign 1315 bytes, the session finds
+    its cached setup certificate (`sap-setup-cert.txt`, 2385 bytes) and posts to
+    `signSapSetup` (735-byte body, no Anisette headers); the answer is 500 with the
+    body `sign-sap-setup-buffer = Error`. So the guest builds a FairPlay setup
+    message and Apple's server refuses that message. No CoreFP / CoreADI module is loaded in
+    `accountsd` when the trace starts.
   - The server answers the sign-in request with HTTP 200 and no provisioning action
     for `AMSAnisette` (`handleResponse:` returns nil, the provisioning task never
     starts); AMS turns the answer into "Authentication Failed" (`AMSErrorDomain` 100)
     and the sheet in Settings closes.
   - The many "Bag Value Missing" errors (204) around it are optional bag keys and are
     logged as having no functional impact.
-  Not established: what `-45061` means for `adid` on this guest, and which of the two
-  missing pieces the server refuses.
+  Not established: what `-45061` means for `adid` on this guest, whether the server
+  would accept the sign-in with a valid Mescal signature alone, and why the setup
+  message is refused (the guest has no hardware FairPlay identity; not shown to be
+  the reason).
+
+  Forwarding the FairPlay work to the real iPhone (bridge, like Anisette) was
+  investigated and does not line up. The guest (iOS 27.2) builds the setup buffer
+  through the modern FPDI stack (`AMSFairPlayDeviceIdentitySession` /
+  `AMSMescalFairplaySession` / `AMSFairPlayDeviceIdentityProvider`). The jailbroken
+  phone runs an older AppleMediaServices (338 vs 400 Obj-C classes) that has none of
+  those classes — only `AMSMescalFairPlay` and `AMSFairPlayContext`. `deploy/fp_sap_engine.py`
+  (read-only probe) confirms on the phone: `AMSMescalFairPlay` opens but produces no
+  buffer from bare calls, and `AMSFairPlayDeviceIdentitySession` is absent. So there is
+  no matching Obj-C boundary to bridge phone<->guest. The only layer common to both
+  versions is the FairPlay IOKit user client (`AvpFairPlayUserClient`), but that same
+  user client also serves content-key decryption, so a proxy there would be a general
+  FairPlay/DRM proxy, out of scope for this project. The remaining in-bounds path is
+  the Mac's own FairPlay device (`VPHONE_FAIRPLAY=1`): same guest AMS, real Mac SEP, no
+  bridge.
+
+  Measured 2026-12-06. Booted `labphone-guard` with `VPHONE_FAIRPLAY=1`, no bridge, no
+  agent. `ioreg` confirmed the device was live and in use: `AvpFairPlayDriver`
+  registered/matched/active, three `AvpFairPlayUserClient` open (two from `adid`, one
+  from `fairplaydeviceidentityd`). The store sign-in still failed the same way:
+  `signSapSetup` answered 500 with `sign-sap-setup-buffer = Error`, then
+  Authentication Failed. No SEP keystore timeout this time; the attempt closed
+  cleanly.
+  Correction (same day): this did not test what it was meant to. The three user
+  clients belong to `adid` and `fairplaydeviceidentityd`; `accountsd` never opens the
+  FairPlay driver, no `fairplayd` activity appears in the log, and AMS logs
+  "FairPlayDeviceIdentity: No signed action matched" for both requests. The
+  `signSapSetup` buffer is built by the Mescal session inside `accountsd`, in
+  software, so the Mac's device cannot change it, and its refusal says nothing
+  about the Mac's FairPlay identity.
+
+  State: the store refuses the guest's Mescal (SAP) setup buffer, with or without
+  the Mac's FairPlay device, and the reason is not known: the `Error` body is opaque.
+  Traced with `--devkeys`: `-[AMSMescalFairPlay initWithMescalType:logKey:error:]`
+  succeeds, `exchangeData:` turns the cached 2385-byte setup certificate into a
+  360-byte message with no local error (`isComplete` = NO, as expected after the
+  first leg), and that message is what `signSapSetup` answers `Error` to. During
+  those calls no MobileGestalt, IOKit-by-name or `sysctlbyname` read was seen on the
+  FairPlay thread (12 exported entry points probed; code that issues MIG calls
+  itself would not show). So nothing fails on the device: the server rejects a
+  message the local FairPlay code considers valid.
+  The message is built by `fairplayd.H2`, not inside `accountsd`:
+  `deploy/fairplayd_activity.py` shows it receiving Mach messages 1200, 1201, 1202
+  (x3) at the same milliseconds as `initWithMescalType:` and `exchangeData:`, and
+  1202 again at `dealloc`. No call into a kernel driver through the IOKit library
+  was seen in `fairplayd.H2` during them (a hand-made MIG call would not show).
+  With `deploy/fp_sap_bridge.py` forwarding `AMSMescalFairPlay` from the guest's
+  `accountsd` to the phone's (2026-12-06), the phone built the 360-byte message and
+  **`signSapSetup` answered 200** with a 574-byte body instead of 500 `Error`. So the
+  store accepts the phone's SAP message on a request sent by the guest, and the
+  refusal was about which device built the message.
+  Second run, after fixing the bridge (an empty answer to the last exchange leg is
+  success, not an error): the phone session completed (`isComplete` YES) and signed
+  four requests (379-byte signatures). `auth/v1/native` then answered with the `SP`
+  action, AMS ran the type 2 Anisette provisioning (`otp/1.5/finish`, 200),
+  `AMSAnisette` returned `X-Apple-AMD` / `X-Apple-AMD-M`, and the next
+  `auth/v1/native` answered 200 with session cookies and no "Authentication Failed".
+  Later errors in the same trace: "FPDI Signature Error" (902) on a subscription
+  offers request and "Biometric Error" (11); their effect is not assessed.
+  The SAP session lives on the phone: store requests are signed only while the
+  bridge runs.
+  Next the machine-ADI step failed: `AMSErrorDomain 307 "Anisette Provisioning
+  Failed"` after `otp/1.5/finish`. Rather than provision the guest (the adid path
+  tied to the earlier account lock), the bridge now also borrows the phone's type 2
+  Anisette: it replaces the return of `+[AMSAnisette _headersForRequest:account:type:]`
+  for type 2 with `X-Apple-AMD` / `X-Apple-AMD-M` fetched live from the phone
+  (`deploy/adi2_engine.py` confirmed the phone yields them). With both in place
+  (2026-12-06, labphone-guard, no VPHONE_FAIRPLAY, no agent, accountsd restarted
+  first so it rebuilds through the bridge): signSapSetup 200, auth/v1/native 200, no
+  307, and in Settings the Media & Purchases "Set up" disappeared — the store account
+  is configured. Non-fatal in that run: `FPDI Signature Error (902)` on
+  `subscription/offers/device` (it still answered 200) and `Biometric Error (11)` at
+  the end (no prompt shown; the sheet just closed). Store sign-in needs the bridge
+  running throughout; whether the configured state holds or store browsing/downloads
+  work was not tested, and downloaded apps stay FairPlay-encrypted for the phone
+  (out of scope).
+  Store browsing: tried extending the bridge to `itunesstored` and `storekitd`
+  (2026-12-06). `storekitd` cannot be attached (the attach closes the Frida
+  connection and wedges frida-server, so restart it after). `accountsd` and
+  `itunesstored` attach fine, but with both bridged a storefront Retry produced
+  **no** bridged activity at all — no `AMSMescalFairPlay`, no type-2 Anisette — and
+  the storefront still failed to load. So the App Store storefront does not use the
+  Mescal/type-2 path the bridge covers; it signs its content requests some other way
+  (in `itunesstored`/`storekitd`), still to be traced. Sign-in and storefront are
+  separate mechanisms: the bridge gets sign-in through, not browsing.
+  A read-only HTTP trace of `itunesstored` during a storefront Retry
+  (`deploy/store_http_trace.py`) recorded nothing: no NSURLSession request, no
+  store-domain NSError. So the storefront content is fetched by another process —
+  likely `storekitd` (which cannot be instrumented, above) or the App Store app
+  itself. Browsing is blocked on a process we cannot currently reach with Frida, not
+  on a signature the bridge could forward. For later: identify the storefront
+  process, and whether `storekitd` can be made instrumentable the way `adid` was.
+  Correction (same evening, from the system log, no instrumentation): the storefront
+  does use the same mechanism. Every AMS client keeps its own Mescal session and asks
+  for its own type 2 Anisette: the `AppStore` app, `appstored`, `amsengagementd`,
+  `promotedcontentd`, `itunescloudd`. Each one posts `signSapSetup`, gets 500, logs
+  "Mescal Session Failure" and "Failed to generate Anisette (type: 2) ... -45061";
+  in the app this ends in "AMSMediaTokenService: Token request encoding failed", and
+  the storefront needs that media token. `itunesstored` and `storekitd` were simply
+  not the processes involved, which is why bridging/tracing them showed nothing. So
+  the bridge has to cover those processes, not a different signature. Also logged by
+  the app, effect unknown: "Private Access Token: Device authentication invalid" and
+  "Platform does not have LocalAuth".
+
+  Result (2026-12-06): with the bridge extended to `accountsd`, `appstored`,
+  `amsengagementd` and the `AppStore` app, the App Store storefront loads in the
+  guest. Sign-in and browsing work, signed by the real phone, while the bridge runs.
+  The per-app "Get"/download step is not pursued: downloading and running
+  FairPlay-encrypted App Store apps in the guest under a borrowed device identity is
+  content-protection circumvention and out of scope, the same boundary as the
+  FairPlay IOKit user-client proxy. The deliverable is in-guest sign-in to iCloud /
+  Media & Purchases / App Store with the phone as the real device behind the VM, not
+  running protected apps.
+  This also retracts the "version skew" argument above: the FPDI classes are not
+  part of this flow; only `AMSMescalFairPlay` is, and the phone has that class. The Apple ID itself signs in
+  (iCloud); it is the store step that fails.
 - **Turning the fatal guard off in the kernel** — done on a copy of the VM, and not
   enough. On the cloudOS 26.4 research kernel the behaviour is data: the word
   `task_exc_guard_default` is 0x99, and `task_set_exc_guard_default` gives its low byte

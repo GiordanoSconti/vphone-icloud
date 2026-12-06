@@ -97,6 +97,9 @@ No firmware is distributed here, and the passcode is weaker than on a real iPhon
 | `deploy/run_bridge.sh`, `host/anisette-vsock-bridge/` | Host mint bridge in front of AnisetteMiddleware |
 | `deploy/trace_services.sh`, `objc_map.py`, `push_probe.sh`, `phone_push_token.py`, `catch_spawn.py` | Read-only diagnostics (runbook §3) |
 | `deploy/ams_anisette_trace.py` | Read-only trace of the App Store's Anisette path in guest `accountsd` (needs a guest where Frida can enter it, see `docs/STATUS.md`) |
+| `deploy/fp_sap_bridge.py`, `fp_sap_engine.py` | Mescal (FairPlay SAP) session bridge: forwards `AMSMescalFairPlay` from guest `accountsd` to the phone so store requests are signed by a real device. `fp_sap_engine.py` is the phone side and its self-tests (see `docs/STATUS.md`) |
+| `deploy/adi2_engine.py` | Read-only probe: the phone yields the store type 2 Anisette (`X-Apple-AMD`/`-AMD-M`); the bridge borrows these so the guest need not provision its own machine (see `docs/STATUS.md`) |
+| `deploy/fairplayd_activity.py` | Read-only: when guest `fairplayd` receives Mach messages or calls a driver (numbers and sizes only) |
 | `deploy/sep_patch_sks.py` | Patches the guest's SEP firmware so a passcode can be set (see `docs/PASSCODE.md`) |
 | `deploy/sep_split.py`, `sep_disasm.py`, `aks_sel15_probe.py` | Passcode investigation: split and disassemble the SEP firmware, probe `keybagd` (see `docs/SEP-PASSCODE-NOTES.md`) |
 | `deploy/diag/` | Captured logs, git-ignored |

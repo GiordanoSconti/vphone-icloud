@@ -13,7 +13,7 @@ Ctrl-C.
   ams_anisette_trace.py --host 192.168.64.10:27042
   ams_anisette_trace.py --host 192.168.64.10:27042 --process accountsd --out deploy/diag/ams_anisette_trace.log
   # the FairPlay (Mescal) session as well:
-  ams_anisette_trace.py --host 192.168.64.10:27042 --class-regex 'Mescal|FairPlay' --exports '^(CoreFP|CoreADI)$'
+  ams_anisette_trace.py --host 192.168.64.10:27042 --classes AMSAnisette,AMSMescal,AMSMescalSession --exports ''
 """
 from __future__ import annotations
 import argparse, datetime, sys, time
@@ -48,9 +48,37 @@ function has(o, s) { return respondsTo(object_getClass(o), sel(s)); }
 function str(o) { return msgP(o, sel('UTF8String')).readUtf8String(); }
 function plain(s) { return /^[\w.\-:\/ ]{1,100}$/.test(s) ? '"' + s + '"' : '<str len=' + s.length + '>'; }
 
+// An argument typed '@' is only treated as an object when its isa is a class
+// the runtime knows. A struct passed by value shifts the registers, and calling
+// into the runtime with whatever sits there kills the process (seen: accountsd,
+// EXC_ARM_PAC_FAIL in object_getClassName).
+let KNOWN = null;
+const MASKS = [ptr('0x0000000ffffffff8'), ptr('0x007ffffffffffff8')];
+function loadKnown() {
+  KNOWN = new Set();
+  const copyClassList = new NativeFunction(g('objc_copyClassList'), P, [P]);
+  const cnt = Memory.alloc(4);
+  const list = copyClassList(cnt); const n = cnt.readU32();
+  for (let i = 0; i < n; i++) {
+    const c = list.add(i * Process.pointerSize).readPointer();
+    KNOWN.add(c.toString());
+    KNOWN.add(object_getClass(c).strip().toString());
+  }
+  freeFn(list);
+}
+function isObject(o) {
+  if (KNOWN === null) loadKnown();
+  if (o.shr(63).toInt32() === 1) return true; // tagged pointer
+  let isa;
+  try { isa = o.readPointer(); } catch (e) { return false; }
+  for (let i = 0; i < MASKS.length; i++) if (KNOWN.has(isa.and(MASKS[i]).toString())) return true;
+  return false;
+}
+
 function describe(o, depth) {
   try {
     if (o.isNull()) return 'nil';
+    if (!isObject(o)) return '<not an object ' + o + '>';
     const c = cls(o);
     if (has(o, 'UTF8String')) return plain(str(o));
     if (has(o, 'bytes') && has(o, 'length')) return '<data len=' + msgU(o, sel('length')) + '>';
@@ -79,7 +107,16 @@ function describe(o, depth) {
       const u = msgP(o, sel('URL'));
       const a = u.isNull() ? '?' : str(msgP(u, sel('absoluteString'))).split('?')[0];
       const m = msgP(o, sel('HTTPMethod'));
-      return (m.isNull() ? '?' : str(m)) + ' ' + a;
+      let more = '';
+      if ((depth || 0) === 0) {
+        try {
+          const b = has(o, 'HTTPBody') ? msgP(o, sel('HTTPBody')) : NULL;
+          more += ' body=' + (b.isNull() ? 'none' : msgU(b, sel('length')));
+          const h = has(o, 'allHTTPHeaderFields') ? msgP(o, sel('allHTTPHeaderFields')) : NULL;
+          if (!h.isNull()) more += ' headers=' + describe(h, 1);
+        } catch (e) {}
+      }
+      return (m.isNull() ? '?' : str(m)) + ' ' + a + more;
     }
     if (has(o, 'statusCode')) return '<' + c + ' status=' + msgI(o, sel('statusCode')) + '>';
     if (c.indexOf('Number') >= 0 || c.indexOf('Boolean') >= 0) return str(msgP(o, sel('description')));
@@ -120,6 +157,40 @@ function scalar(t, v) {
   return v.toString();
 }
 
+// Text of a server answer, for error answers only (status >= 400). Not UTF-8: hex.
+const msgInit = new NativeFunction(msgSend, P, [P, P, P, 'uint64']);
+function bodyText(d) {
+  try {
+    const n = Number(msgU(d, sel('length')));
+    if (!n) return 'empty';
+    const c = objc_getClass(Memory.allocUtf8String('NSString'));
+    const t = msgInit(msgP(c, sel('alloc')), sel('initWithData:encoding:'), d, 4);
+    if (!t.isNull()) {
+      const text = str(t).replace(/[\w.+-]+@[\w.-]+/g, '<email>').replace(/\s+/g, ' ');
+      return JSON.stringify(text.slice(0, 600));
+    }
+    const bytes = new Uint8Array(msgP(d, sel('bytes')).readByteArray(Math.min(n, 160)));
+    let hex = ''; bytes.forEach((b) => { hex += ('0' + b.toString(16)).slice(-2); });
+    return 'hex ' + hex + (n > 160 ? '...' : '');
+  } catch (e) { return '<? ' + e + '>'; }
+}
+// Extra line for chosen selectors, built from the arguments on entry.
+const EXTRA = {
+  'verificationPromiseForTask:data:type:bag:': (args) => {
+    const task = args[2], data = args[3];
+    if (task.isNull() || !isObject(task) || !has(task, 'response')) return null;
+    const r = msgP(task, sel('response'));
+    if (r.isNull() || !has(r, 'statusCode')) return null;
+    const status = Number(msgI(r, sel('statusCode')));
+    let url = '?';
+    try { url = str(msgP(msgP(r, sel('URL')), sel('absoluteString'))).split('?')[0]; } catch (e) {}
+    let line = '   answer ' + status + ' ' + url;
+    try { line += ' headers=' + describe(msgP(r, sel('allHeaderFields')), 1); } catch (e) {}
+    if (status >= 400 && !data.isNull() && isObject(data)) line += ' body=' + bodyText(data);
+    return line;
+  }
+};
+
 let hooked = 0;
 function traceMethod(className, prefix, m) {
   const name = selName(methodName(m)).readUtf8String();
@@ -140,9 +211,13 @@ function traceMethod(className, prefix, m) {
           else if (ty[0] === '^' || ty === '{') parts.push('ptr');
           else parts.push(scalar(ty, a));
         }
+        if (className === 'AMSMescalFairPlay') { const t = Process.getCurrentThreadId(); INFP[t] = (INFP[t] || 0) + 1; this.fp = t; }
+        if (name === 'signData:bag:' || className === 'AMSMescalFairPlay') ARMED_UNTIL = Date.now() + 3000;
         log('-> ' + label + ' (' + parts.join(', ') + ')');
+        if (EXTRA[name]) { try { const x = EXTRA[name](args); if (x) log(x); } catch (e) { log('   extra failed: ' + e); } }
       },
       onLeave(rv) {
+        if (this.fp !== undefined) INFP[this.fp]--;
         let r = '';
         if (ret === '@') r = describe(rv);
         else if (ret !== 'v') r = scalar(ret, rv);
@@ -182,12 +257,12 @@ function traceErrors(pattern) {
     Interceptor.attach(methodImp(m), {
       onEnter(args) {
         try {
-          if (args[2].isNull()) return;
+          if (args[2].isNull() || !isObject(args[2])) return;
           const d = str(args[2]);
           if (!re.test(d)) return;
           let extra = '';
           const ui = args[4];
-          if (!ui.isNull()) {
+          if (!ui.isNull() && isObject(ui)) {
             ['NSLocalizedDescription', 'NSLocalizedFailureReason', 'AMSDescription'].forEach((k) => {
               const v = msgPP(ui, sel('objectForKey:'), nsstr(k));
               if (!v.isNull() && has(v, 'UTF8String')) {
@@ -227,12 +302,57 @@ function traceExports(pattern) {
     log('module ' + mod.name + ': ' + n + ' exported functions traced');
   });
 }
+// Which device properties are read while the Mescal session builds its buffer.
+// Key names only, never values. '*' marks a read made from inside an
+// AMSMescalFairPlay method on the same thread.
+const INFP = {};
+let ARMED_UNTIL = 0;
+function traceDeviceKeys() {
+  const seen = {};
+  function note(kind, key) {
+    if (Date.now() > ARMED_UNTIL) return;
+    const tid = Process.getCurrentThreadId();
+    const k = kind + ' ' + key + (INFP[tid] > 0 ? ' *' : '');
+    if (seen[k]) return; seen[k] = 1;
+    log('   devkey ' + k);
+  }
+  const cf = (p) => { try { return (!p.isNull() && isObject(p) && has(p, 'UTF8String')) ? str(p) : '?'; } catch (e) { return '?'; } };
+  const cs = (p) => { try { return p.isNull() ? '?' : p.readUtf8String(); } catch (e) { return '?'; } };
+  const spec = [
+    ['MGCopyAnswer', 0, cf], ['MGCopyAnswerWithError', 0, cf], ['MGGetBoolAnswer', 0, cf],
+    ['MGGetSInt32Answer', 0, cf], ['MGGetSInt64Answer', 0, cf], ['MGCopyMultipleAnswers', -1, null],
+    ['IOServiceMatching', 0, cs], ['IOServiceNameMatching', 0, cs],
+    ['IORegistryEntryCreateCFProperty', 1, cf], ['IORegistryEntrySearchCFProperty', 2, cf],
+    ['sysctlbyname', 0, cs], ['IOServiceOpen', -1, null],
+  ];
+  let n = 0;
+  spec.forEach(([name, idx, rd]) => {
+    let addr = null;
+    try { addr = Module.getGlobalExportByName(name); } catch (e) { return; }
+    try {
+      Interceptor.attach(addr, { onEnter(args) { note(name, idx < 0 ? '(call)' : rd(args[idx])); } });
+      n++; hooked++;
+    } catch (e) {}
+  });
+  log('device-key probes: ' + n);
+}
+
 rpc.exports = {
+  devkeys() { traceDeviceKeys(); return true; },
   modules(pattern) {
     const re = new RegExp(pattern, 'i');
     return Process.enumerateModules().filter((m) => re.test(m.name)).map((m) => m.name);
   },
-  start(classes, errorPattern, exportPattern, classPattern) {
+  start(classes, errorPattern, exportPattern, classPattern, loadPaths) {
+    // accountsd loads its store plug-ins on first use: right after a restart the
+    // classes are not there yet. Load the framework they live in, as the plug-in
+    // would, so the hooks are in place before the first call.
+    (loadPaths || []).forEach((path) => {
+      const missing = classes.some((c) => objc_getClass(Memory.allocUtf8String(c)).isNull());
+      if (!missing) return;
+      try { Module.load(path); log('loaded ' + path); } catch (e) { log('could not load ' + path + ': ' + e); }
+    });
+    loadKnown();
     classes.forEach(traceClass);
     if (classPattern) {
       const re = new RegExp(classPattern);
@@ -266,6 +386,10 @@ def main() -> int:
     ap.add_argument("--process", default="accountsd")
     ap.add_argument("--out", default="")
     ap.add_argument("--classes", default=",".join(CLASSES))
+    ap.add_argument("--load", default="/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices",
+                    help="frameworks to load when a traced class is missing (comma separated, '' for none)")
+    ap.add_argument("--devkeys", action="store_true",
+                    help="log which MobileGestalt / IOKit / sysctl keys are read while the Mescal session works (names only)")
     ap.add_argument("--class-regex", default="", help="also trace every ObjC class whose name matches (first 40)")
     ap.add_argument("--exports", default="^CoreADI$", help="regex of module names whose exported functions are traced ('' for none)")
     a = ap.parse_args()
@@ -289,14 +413,22 @@ def main() -> int:
     sc = s.create_script(JS)
     sc.on("message", on_message)
     sc.load()
+    before = set(sc.exports_sync.modules("."))
     emit("[trace] loaded modules matching ADI|FairPlay|CoreFP|Mescal|Anisette: " + ", ".join(sc.exports_sync.modules("ADI|FairPlay|Anisette|adid|CoreFP|Mescal")))
-    r = sc.exports_sync.start([c for c in a.classes.split(",") if c], ERRORS, a.exports, a.class_regex)
+    r = sc.exports_sync.start([c for c in a.classes.split(",") if c], ERRORS, a.exports, a.class_regex,
+                              [x for x in a.load.split(",") if x])
+    if a.devkeys:
+        sc.exports_sync.devkeys()
     emit(f"[trace] {a.host}/{a.process} frida={r['frida']} hooks={r['hooked']} - try the sign-in once, Ctrl-C to stop")
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        pass
+        try:
+            new = sorted(set(sc.exports_sync.modules(".")) - before)
+            emit("[trace] modules loaded during the trace: " + (", ".join(new) if new else "none"))
+        except Exception as e:
+            emit(f"[trace] module list failed: {e}")
     finally:
         try:
             s.detach()
