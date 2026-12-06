@@ -1,0 +1,92 @@
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/PatchSets/FirmwareKernelBasePatchSet.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/PatchSets/FirmwareKernelBasePatchSet.swift
+@@ -158,7 +158,16 @@
+                 the UI.
+                 """,
+                 target: .firmware(.kernelcache),
+-                applicability: VPhonePatchApplicability(iOSBase: .oneOf([.major(18), .major(17), .major(16)])),
++                // Experiment (local change, not upstream): also offer this patch on an
++                // iOS 27 base when VPHONE_EXC_GUARD_27=1 is in the environment. Upstream
++                // pins it to 16-18 because the function finder was only checked there;
++                // on other kernels it can pick the wrong function and the guest will
++                // not boot. Try it on a copy of the VM only.
++                applicability: VPhonePatchApplicability(iOSBase: .oneOf(
++                    ProcessInfo.processInfo.environment["VPHONE_EXC_GUARD_27"] == "1"
++                        ? [.major(18), .major(17), .major(16), .major(27)]
++                        : [.major(18), .major(17), .major(16)]
++                )),
+                 bootEssential: true,
+             ),
+         ],
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
+@@ -155,8 +155,69 @@
+             }
+         }
+ 
++        // Local addition (not upstream): where the chain above finds nothing
++        // (seen on the cloudOS 26.4 kernel), fall back to the default guard
++        // behaviour word, which is data and needs no function finder.
++        if patchExcGuardDefaultWord() { return true }
++
+         log("  [-] thread_guard_violation not found via anchor chain")
+         return false
++    }
++
++    /// Local addition (not upstream). Clear the guard behaviour that
++    /// `task_set_exc_guard_default` gives to hardened tasks.
++    ///
++    /// `task_exc_guard_default` is a 32-bit word. Its low byte is copied into
++    /// `task->task_exc_guard` for tasks with the hardened flags set, its second
++    /// byte for all other tasks. On the 26.4 research kernel the word is 0x99:
++    /// hardened tasks get VM deliver+fatal (0x01|0x08) and Mach port
++    /// deliver+fatal (0x10|0x80), everyone else gets 0. With the low byte
++    /// cleared, hardened tasks get what ordinary tasks already have.
++    ///
++    /// The word is found through its read-only sysctl (`kern.task_exc_guard_default`):
++    /// the oid stores `oid_arg1` (the word's address) 16 bytes before `oid_name`.
++    /// Pointers in the kernel cache are chained fixups whose low 30 bits are the
++    /// target's offset from the cache base, which is the file offset.
++    private func patchExcGuardDefaultWord() -> Bool {
++        guard let nameOff = buffer.findString("task_exc_guard_default") else {
++            log("  [-] task_exc_guard_default: string not found")
++            return false
++        }
++        var candidates: [Int] = []
++        var off = 0
++        let end = buffer.count - 32
++        while off <= end {
++            let name = buffer.readU64(at: off + 16)
++            if name != 0, name >> 63 == 0, Int(name & 0x3FFF_FFFF) == nameOff {
++                let arg1 = buffer.readU64(at: off)
++                let handler = buffer.readU64(at: off + 24)
++                let target = Int(arg1 & 0x3FFF_FFFF)
++                if arg1 != 0, handler >> 63 == 1, target > 0, target + 4 <= buffer.count {
++                    candidates.append(target)
++                }
++            }
++            off += 8
++        }
++        guard candidates.count == 1, let varOff = candidates.first else {
++            log("  [-] task_exc_guard_default: expected one sysctl entry, found \(candidates.count)")
++            return false
++        }
++        let old = buffer.readU32(at: varOff)
++        guard old & 0xFFFF_0000 == 0, old & 0x88 != 0 else {
++            log("  [-] task_exc_guard_default at foff 0x\(String(format: "%X", varOff)) holds 0x\(String(format: "%X", old)): not a fatal default, left alone")
++            return false
++        }
++        let new = old & 0xFFFF_FF00
++        log("  [*] task_exc_guard_default at foff 0x\(String(format: "%X", varOff)): 0x\(String(format: "%X", old)) -> 0x\(String(format: "%X", new))")
++        let bytes = withUnsafeBytes(of: new.littleEndian) { Data($0) }
++        emit(
++            varOff,
++            bytes,
++            patchID: "kernel-boot-thread_guard_violation",
++            virtualAddress: fileOffsetToVA(varOff),
++            description: "task_exc_guard_default: no guard delivery for hardened tasks",
++        )
++        return true
+     }
+ 
+     /// `movk xN, #imm, lsl #48` whose top bits are GUARD_TYPE_MACH_PORT.

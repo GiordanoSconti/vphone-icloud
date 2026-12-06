@@ -285,12 +285,20 @@ grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/si
 | `akd` | `AKUnderlyingADIErrors -45017`, `AKAnisetteError -8025/-8004` | guest ADI is not provisioned | agent hooks on `AKNativeAnisetteService` (1.5) |
 | GSA | HTTP 434 + `X-Apple-I-MD-DATA`, `ec=-22421` | one-time password too old, server asks for resync | fresh mint (`?fresh=1`), 10 s refresh — already in the agent |
 | GSA | `ec=-22410` | identity headers not coherent | all headers must come from the same mint |
-| GSA | `ec=-22406`, `ec=-20970` | credentials refused; also seen as temporary throttling | check the password; otherwise wait |
+| GSA | `ec=-22406`, `ec=-20970` | credentials refused; also seen as temporary throttling | check the password; otherwise wait. After a password change, see 5 ("requests start by themselves") |
+| GSA | `ec=-20209` "This Apple Account has been locked for security reasons" | account locked by Apple | stop everything; unlock at iforgot.apple.com from a trusted device, not from the guest |
+| GSA | HTTP 440, `ec=-3000076` | request refused before any password check; seen with Anisette produced through the Mac's FairPlay device | none; see [FAIRPLAY-DEVICE.md](FAIRPLAY-DEVICE.md) |
+| agent log | `MidService/startMachineProvisioning`, then `AKUnderlyingADIErrors -43004` / `-45061` | `adid` is running in the guest and `akd` is provisioning it with the phone's headers | stop the agent; `launchctl disable system/com.apple.adid` and `…absd`, reboot |
+| guest crash log | `akd`, `EXC_ARM_PAC_FAIL` at `0x…d63f093f`, queue `com.apple.ak.anisette.xpc` | agent older than 2026-12-06 calling a reply block's signed pointer | update `deploy/agent-src/agent.js`; `run_agent.sh` rebuilds it |
 | `gsas…/postdata` | 401 `ec=-800012` "Push token is invalid" | guest has no APNs token | phone token via `--phone` (1.5) |
 | Preferences | `AAAbsintheError -44303` (AppleAccount `-4403`) | NAC session cannot start in the VM | Absinthe bridge (1.6) |
 | `curl` | exit 7 | nothing listening on that port | start the service (1.2 / 1.3) |
 | `curl` | exit 28 (timeout) on `:6971` and `:6972` | middleware cannot reach the phone | fix `fridaHost` in `middleware.json` (1.2), restart the middleware |
-| Frida | `timeout was reached`, crash "while initializing suspended process", `connection is closed` | process cannot be instrumented on this guest (`accountsd`, `fairplayd`) | none known |
+| Frida | `timeout was reached`, crash "while initializing suspended process", `connection is closed` | process cannot be instrumented on this guest (`accountsd`, `fairplayd`, `appleaccountd`, `adid`), or the guest is overloaded | none known. Do not leave a tracer retrying: see the next row |
+| Frida | `process with pid N either refused to load frida-agent, or terminated during injection`, with N changing | the attach kills the process (`identityservicesd`) and `trace_services` retries every 2 s | stop the tracer at once and drop that process from `--procs` |
+| Settings | "Could Not Sign In – User name or password is incorrect" after the password was accepted (`ec=0`); guest log: `Encountered incomplete Anisette info! { M: (null), O: (null) … }`, then `Response code: 401` | the iCloud step in Settings got an attestation object without anisette | agent from 2026-12-06 or later (`hooks installed: 34` without the local options) |
+| agent log | `allHeaders err TypeError: not a function`, then `AKAnisetteError -8001` | same cause, older agent | same |
+| App Store | "Authentication Failed", `AMSErrorDomain Code=100`; `accountsd`: `AMSAnisette … error = -45017`, `signSapSetup` → 500 | the store's own sign-in, not covered by the bridge | none; see [STATUS.md](STATUS.md) |
 | phone Frida | `connection is closed` on script load | the phone's frida-server drops large bundles | use the raw-runtime scripts (`objc_map.py`, `phone_push_token.py`) |
 
 ## 5. Troubleshooting
@@ -304,14 +312,31 @@ grep -E 'HTTP->|HTTP<-|ec=|ERR-BODY|NSError|publicAPSTokenString' deploy/diag/si
   agent reaches the phone but the middleware does not: its `fridaHost` is stale (1.0).
   Do not attempt a sign-in in this state.
 - **Agent shows no `phone push token` line** — phone unreachable or locked; recheck 1.1.
+- **Requests start by themselves** (lines in the agent log with nobody touching the
+  guest, `papp = familycircled` or another daemon in the request body) — a guest
+  daemon is re-authenticating with what the guest has stored. After a password
+  change that is the old password, and each try is a refused sign-in (`-22406`).
+  Stop the agent, disable the daemons that were turned back on, reboot, and only
+  then answer the password prompt, once. Check before any sign-in that
+  `grep -c -E "MidService|22406|20209" deploy/diag/signin.log` stays at 0 for two
+  minutes.
+- **`adid` in the guest** — must not be running while the bridge is used:
+  `launchctl print system/com.apple.adid` has to answer `Could not find service`.
+  It is disabled on a guest made from a vphone-cli template; it is only on if you
+  enabled it (as the experiment in [FAIRPLAY-DEVICE.md](FAIRPLAY-DEVICE.md) does).
+- **A button in Settings does nothing** (for example "Sign Out But Don't Erase →
+  Continue") — Settings is probably waiting for a daemon that is disabled in the
+  guest. Capture the guest syslog (3.1) while pressing it and look for
+  `Code=4099` / `No such process`, which names the service.
 
 ## 6. Known limits
 
 - No passcode can be set on a stock guest (`keybagd`: `change-secret failed e00002ce`);
   it needs the SEP firmware change described in [PASSCODE.md](PASSCODE.md).
 - Keychain adds from `accountsd` fail with `-25293`.
-- The CDP/Octagon daemon is absent, so iCloud Keychain trust and Advanced Data
-  Protection are not available.
+- iCloud Keychain trust and Advanced Data Protection are not available. Their
+  daemon (`cdpd`) is disabled by vphone-cli's service profile rather than absent;
+  with it enabled the flow has not been completed. See [STATUS.md](STATUS.md).
 - `accountsd` and `fairplayd` cannot be instrumented with Frida.
 
 ## 7. Handling the logs

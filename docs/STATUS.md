@@ -1,4 +1,4 @@
-# Status — in-guest Apple ID / iCloud sign-in (2026-11-29)
+# Status — in-guest Apple ID / iCloud sign-in (2026-12-06)
 
 ## What works
 
@@ -15,6 +15,14 @@ device-bound computations done by a real jailbroken iPhone:
 After this the guest's account store holds an active, authenticated
 `com.apple.account.AppleAccount` with its service tokens. CloudKit, IDS and
 push delivery inside the guest were **not** verified.
+
+On 2026-12-06 the whole flow was repeated from a signed-out guest with a passcode
+(sign out, then a first sign-in), after three agent fixes: the block-pointer
+re-signing in `callBlock`, the nil case in `allHeaders`, and filling
+`AKBAAAttestationData` from the snapshot. Without the last one Settings got that
+object with empty machine ID and one-time password, sent its iCloud request without
+them and showed "Could Not Sign In" (HTTP 401), although the password step had
+returned `ec=0`.
 
 ## Components and start order
 
@@ -39,12 +47,96 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
   e00002ce`). It works with one instruction changed in the guest's SEP firmware:
   see [PASSCODE.md](PASSCODE.md).
 - **Keychain** — adds from `accountsd` fail with `-25293`.
-- **iCloud Keychain trust / Advanced Data Protection** — the CDP/Octagon daemon is absent.
+- **iCloud Keychain trust / Advanced Data Protection** — not working. The daemon
+  (`cdpd`) is not absent, as written here before: vphone-cli's `trimmed` service
+  profile disables it (see "Guest services" below). With it enabled the guest asks
+  for another device's passcode; that step has not been completed.
+- **The Mac's FairPlay/ADI device as a replacement for the iPhone** — the guest
+  produces Anisette data through it, and Apple's server refuses the requests
+  (HTTP 440): [FAIRPLAY-DEVICE.md](FAIRPLAY-DEVICE.md).
 - **Frida on `accountsd` and `fairplayd`** — these cannot be instrumented on this guest.
+  Also `identityservicesd` and `appleaccountd`: an attach attempt kills
+  `identityservicesd`, and a tracer that retries keeps it in a crash loop. `adid`:
+  Frida gets in and the process is then killed with `EXC_GUARD` /
+  `GUARD_TYPE_VIRT_MEMORY` / `DEALLOC_GAP` (frida-server 17.31.0), a kernel memory
+  guard that is fatal in that process.
+- **App Store / Media & Purchases sign-in** — the App Store app and its daemons run
+  once re-enabled, and `akd` gets the store credentials (`ec=0`), but the store's own
+  sign-in fails in `accountsd` ("Authentication Failed", `AMSErrorDomain` 100) for two
+  device-bound reasons the bridge does not cover:
+  1. `AMSAnisette` asks `com.apple.adid` directly, not `akd`
+     (`Failed to generate Anisette (type: 2) headers. error = -45017`; with `adid`
+     disabled the lookup fails with "No such process");
+  2. the FairPlay signing session, `POST https://fpinit.itunes.apple.com/v1/signSapSetup`,
+     is answered with HTTP 500.
+  Whether the second follows from the first was not separated.
+- **Turning the fatal guard off in the kernel** — done on a copy of the VM, and not
+  enough. On the cloudOS 26.4 research kernel the behaviour is data: the word
+  `task_exc_guard_default` is 0x99, and `task_set_exc_guard_default` gives its low byte
+  (VM and Mach-port guards, deliver + fatal) to hardened tasks and its second byte (0)
+  to everyone else, which is why Frida works in `akd` and killed `adid`.
+  vphone-cli's own patch (`kernel-boot-thread_guard_violation`, limited to iOS 16–18
+  bases) does not find its function in this kernel; `host/vphone-cli-exc-guard-ios27.patch`
+  offers it on an iOS 27 base when `VPHONE_EXC_GUARD_27=1` and adds a fallback that
+  clears that byte. Applied with `cfw update-kernel` (data kept), the guest boots and
+  `sysctl kern.task_exc_guard_default` reads 0 instead of 153.
+  With the guard off, attaching to `adid` still kills it, now with `EXC_BREAKPOINT`
+  (`brk 1337`) at the same place in Frida's injected code: where the kernel used to
+  raise the guard on `mach_vm_deallocate`, the call now fails and Frida aborts on its
+  own. So the cause is inside Frida's memory handling in that process
+  (frida-server 17.31.0), not the guard. Not investigated further.
 
 ## Not verified
 
 - CloudKit, IDS and push delivery inside the guest.
+- App Store, Media & Purchases, Messages, FaceTime, Find My. Their daemons and apps
+  were off or removed in the guest until 2026-12-06 (next section); none has been
+  exercised since.
+
+## Guest services: what vphone-cli turns off
+
+A VM made from a vphone-cli template has the `trimmed` service profile: about 135
+launchd jobs disabled and ten system apps removed (kept as backups in the guest).
+Among them `adid`, `absd`, `cdpd`, `identityservicesd`, `imagent`, `appstored`,
+`itunesstored`, `itunescloudd`, the Find My daemons, `familycircled`, `followupd`,
+`appleidsetupd`; and the apps App Store, iTunes Store, Messages, FaceTime, Find My,
+Wallet, Home, Games, News, TV. Read the state with `services.profile` and
+`apps.removed_system` on the VM's control socket; turn things back on with
+`launchctl enable system/<label>` (takes a reboot) and `apps.restore_system`.
+Details and commands: [FAIRPLAY-DEVICE.md](FAIRPLAY-DEVICE.md) and vphone-cli's
+`Research/Guest/service_trimming.md`.
+
+With all of the above re-enabled and restored, and the FairPlay device off, the guest
+boots and unlocks normally (one guest, 2026-12-06). With the profile removed
+completely (`services.profile.apply` with `"profile":"none"`, about 540 processes) it
+still boots, but it is overloaded: apps are killed by the 10-second launch watchdog
+(`0x8BADF00D`, "scene-create watchdog transgression"), `duetexpertd` crash-loops, and
+Frida attaches time out. Use the `trimmed` profile with an `allow` list of the
+daemons you need instead.
+
+## Rules learned the hard way (2026-12-06)
+
+- **Keep `adid` and `absd` disabled while the bridge is in use.** With `adid`
+  running, guest `akd` sends `MidService/startMachineProvisioning` and
+  `finishMachineProvisioning` with the phone's headers injected by the agent (both
+  answered 200), then fails with `AKUnderlyingADIErrors -43004` / `-45061`. In the
+  session where this happened, after a night of refused sign-in attempts through
+  the Mac's device, Apple locked the test account (`ec -20209`). Which of the two
+  caused the lock is not known.
+- **After a password change, stop the background daemons before re-authenticating.**
+  The guest still holds the old password; `familycircled` (through `accountsd`)
+  retried with it on its own and got `ec -22406` twice within a minute. Disable the
+  re-enabled daemons, reboot, then answer the password prompt once.
+- **Use a secondary account, and one attempt at a time.** Every refused request
+  counts on Apple's side.
+- **`akd` crash when another process asks for Anisette** — fixed in the agent
+  (`callBlock`, 2026-12-06). `akd` was killed with `EXC_ARM_PAC_FAIL` on the queue
+  of `com.apple.ak.anisette.xpc` whenever a client's reply block was called: its
+  invoke pointer is signed in a way Frida's call stub does not expect. Seen during
+  the device-passcode and recovery-key steps and with more daemons enabled.
+- **Sign-out needs daemons the profile disables.** With `cdpd` and the Find My
+  daemons off, "Sign Out But Don't Erase → Continue" does nothing. Not yet confirmed
+  which of them it waits for.
 
 ## Passcode / `e00002ce`: resolved
 

@@ -69,6 +69,19 @@ function install() {
           if (!IS_APPLE.test(url)) return;
           let method = '?'; try { method = req.HTTPMethod().toString(); } catch (e) {}
           log('HTTP-> ' + method + ' ' + url);
+          // Header names with value lengths only (never the values): shows
+          // whether identity headers such as X-Apple-I-MD are present at all.
+          try {
+            const h = req.allHTTPHeaderFields();
+            if (h && !h.isNull()) {
+              const ks = h.allKeys(); const out = [];
+              for (let i = 0; i < ks.count(); i++) {
+                const k = ks.objectAtIndex_(i);
+                out.push(k.toString() + '(' + h.objectForKey_(k).toString().length + ')');
+              }
+              log('  hdrs: ' + out.sort().join(' '));
+            }
+          } catch (e) {}
           if (cbIdx >= 0) attachResp(args[cbIdx]);
         } catch (e) {}
       }
@@ -93,6 +106,23 @@ function install() {
       }
     });
   } catch (e) { log('statusCode hook err ' + e); }
+
+  // Identity headers, whenever they are set on a request (name and value
+  // length only). They can be added after the task is created, where the
+  // 'hdrs:' line above does not see them.
+  try {
+    const sv = ObjC.classes.NSMutableURLRequest['- setValue:forHTTPHeaderField:'];
+    Interceptor.attach(sv.implementation, {
+      onEnter(a) {
+        try {
+          const f = new ObjC.Object(a[3]).toString();
+          if (!/^X-Apple-I-MD|^X-Mme-Device-Id|^X-Apple-I-SRL|^X-Apple-HB|BAA/i.test(f)) return;
+          const v = a[2].isNull() ? null : new ObjC.Object(a[2]).toString();
+          log('  set ' + f + ' len=' + (v === null ? 'nil' : v.length));
+        } catch (e) {}
+      }
+    });
+  } catch (e) { log('setValue hook err ' + e); }
 
   // Response plists / json (small, likely to carry service error codes)
   const attachClassParse = (cn, sel, dataIdx) => {
