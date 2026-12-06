@@ -54,8 +54,8 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
 - **The Mac's FairPlay/ADI device as a replacement for the iPhone** — the guest
   produces Anisette data through it, and Apple's server refuses the requests
   (HTTP 440): [FAIRPLAY-DEVICE.md](FAIRPLAY-DEVICE.md).
-- **Frida on `accountsd`** — cannot be instrumented on this guest; the attach times
-  out. Also `identityservicesd` and `appleaccountd`: an attach attempt kills
+- **Frida on `accountsd`** — cannot be instrumented on a stock guest; the attach times
+  out (it works on a copy with the kernel's MIG filter off, see below). Also `identityservicesd` and `appleaccountd`: an attach attempt kills
   `identityservicesd`, and a tracer that retries keeps it in a crash loop. `adid` and
   `fairplayd.H2` can be entered only with a patched Frida agent: see "Frida in
   sandbox-filtered daemons" below.
@@ -103,8 +103,18 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
   - `accountsd`: `thread_resume` (247) is denied. Frida's injected start-up code
     retries it (64 refusals logged) and the attach times out before the agent loads.
     The process survives with a stuck thread; restart it (`killall -9 accountsd`).
-  - A general fix (the filter itself, in the research kernel of a test copy) is being
-    looked for. Not done.
+  - A general fix, run once on a test copy: `host/vphone-cli-mig-filter.patch`
+    (on top of the exc-guard patch, opt-in with `VPHONE_MIG_FILTER_OFF=1`). After
+    `cfw update-kernel` the guest boots and Frida 17.31.0 attaches to `accountsd`
+    (read-only class map of `AMSAnisette`), which it could not do before. That copy
+    also carried the patched Frida agent; whether the agent patch is still needed
+    with the filter off was not checked, nor were `appleaccountd` and
+    `identityservicesd`. In
+    `ipc_kobject_server` the kernel asks for the task's MIG filter bitmap and skips the
+    check when there is none; the patch turns that `cbz` into an unconditional branch,
+    so no task is filtered. One instruction, found by the shape of the bitmap test,
+    which occurs once in the cloudOS 26.4 kernel cache. The rest of the sandbox is
+    untouched. For a test copy of the VM only.
 
 ## Not verified
 

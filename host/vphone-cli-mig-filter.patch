@@ -1,0 +1,88 @@
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
+@@ -33,6 +33,11 @@
+     func patchExcGuardBehavior() -> Bool {
+         log("\n[26] exc_guard: disable thread_guard_violation")
+ 
++        // Local addition (not upstream), opt-in: see patchMachKobjFilter().
++        if ProcessInfo.processInfo.environment["VPHONE_MIG_FILTER_OFF"] == "1" {
++            patchMachKobjFilter()
++        }
++
+         // Step 1: locate the anchor string.
+         guard let strOff = buffer.findString("com.apple.security.only-one-exception-port") else {
+             log("  [-] anchor string not found")
+@@ -220,6 +225,73 @@
+         return true
+     }
+ 
++    /// Local addition (not upstream), opt-in with `VPHONE_MIG_FILTER_OFF=1`.
++    /// Switch off the sandbox's per-task filter on kernel MIG routines.
++    ///
++    /// A sandbox profile can give a task a bitmap of the kernel MIG routines it
++    /// may call. `ipc_kobject_server` tests it before each routine:
++    ///
++    ///     bl   task_get_mach_kobj_filter_mask
++    ///     cbz  x0, call_routine            ; no mask: not filtered
++    ///     adrp x8, mac_task_kobj_msg_evaluate@PAGE
++    ///     cmn  wIdx, #1 ; b.eq evaluate
++    ///     asr  w9, wIdx, #3 ; ldrb w9, [x0, w9, sxtw] ; and w10, wIdx, #7
++    ///     lsr  w9, w9, w10 ; tbnz w9, #0, call_routine
++    ///     ... ask the policy, deny on a non-zero answer
++    ///
++    /// Daemons such as adid, fairplayd and accountsd are denied mach_vm_remap,
++    /// task_threads or thread_resume this way ("deny(1) syscall-mig <n>" in the
++    /// kernel log), and a debugger injected into them cannot work. The `cbz`
++    /// becomes an unconditional branch, so every task is treated as unfiltered.
++    /// The rest of the sandbox is untouched. For a research VM copy only.
++    @discardableResult
++    private func patchMachKobjFilter() -> Bool {
++        var sites: [Int] = []
++        var off = 12
++        let end = buffer.count - 24
++        while off <= end {
++            let cmn = buffer.readU32(at: off)
++            if cmn & 0xFFFF_FC1F == 0x3100_041F { // cmn wN, #1
++                let rn = (cmn >> 5) & 31
++                let shift = buffer.readU32(at: off + 8)
++                let load = buffer.readU32(at: off + 12)
++                let mask = buffer.readU32(at: off + 16)
++                if shift & 0xFFFF_FC00 == 0x1303_7C00, (shift >> 5) & 31 == rn, // asr w, wN, #3
++                   load & 0xFFE0_FC00 == 0x3860_C800, (load >> 5) & 31 == 0, // ldrb w, [x0, w, sxtw]
++                   mask & 0xFFFF_FC00 == 0x1200_0800, (mask >> 5) & 31 == rn // and w, wN, #7
++                {
++                    sites.append(off)
++                }
++            }
++            off += 4
++        }
++        guard sites.count == 1, let site = sites.first else {
++            log("  [-] mach kobj filter: expected one bitmap test, found \(sites.count)")
++            return false
++        }
++        for back in 1 ... 3 {
++            let at = site - back * 4
++            let insn = buffer.readU32(at: at)
++            guard insn & 0xFF00_001F == 0xB400_0000 else { continue } // cbz x0, target
++            let imm19 = Int((insn >> 5) & 0x7FFFF)
++            let target = at + imm19 * 4
++            guard imm19 < 0x40000, target > site, target - site < 0x200,
++                  let branch = ARM64Encoder.encodeB(from: at, to: target)
++            else { break }
++            log("  [*] mach kobj filter: cbz at foff 0x\(String(format: "%X", at)) -> b 0x\(String(format: "%X", target))")
++            emit(
++                at,
++                branch,
++                patchID: "kernel-boot-thread_guard_violation",
++                virtualAddress: fileOffsetToVA(at),
++                description: "ipc_kobject_server: treat every task as having no MIG filter mask",
++            )
++            return true
++        }
++        log("  [-] mach kobj filter: no `cbz x0` before the bitmap test")
++        return false
++    }
++
+     /// `movk xN, #imm, lsl #48` whose top bits are GUARD_TYPE_MACH_PORT.
+     ///
+     /// EXC_GUARD_ENCODE_TYPE puts the guard type in bits 61-63 of the code,
