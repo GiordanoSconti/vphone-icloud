@@ -96,6 +96,7 @@ No firmware is distributed here, and the passcode is weaker than on a real iPhon
 | `deploy/absinthe_bridge.sh`, `absinthe_bridge.py`, `agent-src/absinthe_guest.js` | Absinthe/NAC bridge between guest Preferences and the phone |
 | `deploy/run_bridge.sh`, `host/anisette-vsock-bridge/` | Host mint bridge in front of AnisetteMiddleware |
 | `deploy/trace_services.sh`, `objc_map.py`, `push_probe.sh`, `phone_push_token.py`, `catch_spawn.py` | Read-only diagnostics (runbook §3) |
+| `deploy/ams_anisette_trace.py` | Read-only trace of the App Store's Anisette path in guest `accountsd` (needs a guest where Frida can enter it, see `docs/STATUS.md`) |
 | `deploy/sep_patch_sks.py` | Patches the guest's SEP firmware so a passcode can be set (see `docs/PASSCODE.md`) |
 | `deploy/sep_split.py`, `sep_disasm.py`, `aks_sel15_probe.py` | Passcode investigation: split and disassemble the SEP firmware, probe `keybagd` (see `docs/SEP-PASSCODE-NOTES.md`) |
 | `deploy/diag/` | Captured logs, git-ignored |

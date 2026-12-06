@@ -69,6 +69,23 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
   2. the FairPlay signing session, `POST https://fpinit.itunes.apple.com/v1/signSapSetup`,
      is answered with HTTP 500.
   Whether the second follows from the first was not separated.
+  Traced on 2026-12-06 with `deploy/ams_anisette_trace.py` in `accountsd`, on the
+  test copy where Frida can enter it and `adid` is enabled:
+  - `accountsd` opens an XPC connection to `com.apple.adid` itself (CoreADI is not
+    loaded in it) and gets `-45061` back within a millisecond;
+    `+[AMSAnisette _headersForRequest:account:type:]` returns nil. The sign-in
+    request to `auth.itunes.apple.com/auth/v1/native` goes out without Anisette.
+  - `signSapSetup` is answered 500 and AMS reports "Mescal Session Failure: Context
+    establishment failed during data exchange"; the sign-in request carries no
+    Mescal signature either.
+  - The server answers the sign-in request with HTTP 200 and no provisioning action
+    for `AMSAnisette` (`handleResponse:` returns nil, the provisioning task never
+    starts); AMS turns the answer into "Authentication Failed" (`AMSErrorDomain` 100)
+    and the sheet in Settings closes.
+  - The many "Bag Value Missing" errors (204) around it are optional bag keys and are
+    logged as having no functional impact.
+  Not established: what `-45061` means for `adid` on this guest, and which of the two
+  missing pieces the server refuses.
 - **Turning the fatal guard off in the kernel** — done on a copy of the VM, and not
   enough. On the cloudOS 26.4 research kernel the behaviour is data: the word
   `task_exc_guard_default` is 0x99, and `task_set_exc_guard_default` gives its low byte
