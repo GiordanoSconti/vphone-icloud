@@ -101,7 +101,8 @@ No firmware is distributed here, and the passcode is weaker than on a real iPhon
 | `deploy/diag/` | Captured logs, git-ignored |
 | `host/vphone-cli-fairplay-device.patch`, `docs/FAIRPLAY-DEVICE.md` | Research: asking Virtualization for its FairPlay/ADI device (opt-in vphone-cli change; builds, not yet run) |
 | `host/vphone-cli-notices-sigttou.patch` | Fix for a vphone-cli 2.19.0 build that never ends when started from Terminal (see `docs/FAIRPLAY-DEVICE.md`) |
-| `host/vphone-cli-exc-guard-ios27.patch` | Experiment: make hardened guest processes survive EXC_GUARD on an iOS 27 base / cloudOS 26.4 kernel (`VPHONE_EXC_GUARD_27=1`, then `cfw update-kernel`). The kernel change works; Frida still cannot stay in `adid` (see `docs/STATUS.md`) |
+| `host/vphone-cli-exc-guard-ios27.patch` | Experiment: make hardened guest processes survive EXC_GUARD on an iOS 27 base / cloudOS 26.4 kernel (`VPHONE_EXC_GUARD_27=1`, then `cfw update-kernel`). The kernel change works; it was not what kept Frida out of `adid` (see `docs/STATUS.md`) |
+| `deploy/patch_frida_agent.py` | Stopgap: patches the guest's `frida-agent.dylib` (17.31.0) so Frida survives in daemons whose sandbox denies `mach_vm_remap` (`adid`, `fairplayd.H2`). Not a general fix: `accountsd` still cannot be entered (see `docs/STATUS.md`) |
 | `docs/` | Runbook, status, architecture notes |
 | `guest/` | Earlier tweak-based approach (AnisetteRemote.tweak, TweakLoader). Not used any more |
 

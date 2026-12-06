@@ -54,12 +54,11 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
 - **The Mac's FairPlay/ADI device as a replacement for the iPhone** — the guest
   produces Anisette data through it, and Apple's server refuses the requests
   (HTTP 440): [FAIRPLAY-DEVICE.md](FAIRPLAY-DEVICE.md).
-- **Frida on `accountsd` and `fairplayd`** — these cannot be instrumented on this guest.
-  Also `identityservicesd` and `appleaccountd`: an attach attempt kills
-  `identityservicesd`, and a tracer that retries keeps it in a crash loop. `adid`:
-  Frida gets in and the process is then killed with `EXC_GUARD` /
-  `GUARD_TYPE_VIRT_MEMORY` / `DEALLOC_GAP` (frida-server 17.31.0), a kernel memory
-  guard that is fatal in that process.
+- **Frida on `accountsd`** — cannot be instrumented on this guest; the attach times
+  out. Also `identityservicesd` and `appleaccountd`: an attach attempt kills
+  `identityservicesd`, and a tracer that retries keeps it in a crash loop. `adid` and
+  `fairplayd.H2` can be entered only with a patched Frida agent: see "Frida in
+  sandbox-filtered daemons" below.
 - **App Store / Media & Purchases sign-in** — the App Store app and its daemons run
   once re-enabled, and `akd` gets the store credentials (`ec=0`), but the store's own
   sign-in fails in `accountsd` ("Authentication Failed", `AMSErrorDomain` 100) for two
@@ -80,11 +79,32 @@ enforcement there, and an injected dev-signed dylib never gets executable pages.
   offers it on an iOS 27 base when `VPHONE_EXC_GUARD_27=1` and adds a fallback that
   clears that byte. Applied with `cfw update-kernel` (data kept), the guest boots and
   `sysctl kern.task_exc_guard_default` reads 0 instead of 153.
-  With the guard off, attaching to `adid` still kills it, now with `EXC_BREAKPOINT`
-  (`brk 1337`) at the same place in Frida's injected code: where the kernel used to
-  raise the guard on `mach_vm_deallocate`, the call now fails and Frida aborts on its
-  own. So the cause is inside Frida's memory handling in that process
-  (frida-server 17.31.0), not the guard. Not investigated further.
+  With the guard off, attaching to `adid` still killed it, now with `EXC_BREAKPOINT`
+  (`brk 1337`). Neither crash was the cause: see the next item.
+- **Frida in sandbox-filtered daemons** — partly solved, with a stopgap. The cause is
+  the sandbox's filter on kernel MIG calls, which each daemon's profile sets
+  differently. The kernel log names every refusal
+  (`Autobox: adid(768) deny(1) syscall-mig 317`); the number is an index into the
+  kernel's routine-name table.
+  - `adid`: `mach_vm_remap` (317) is denied. Frida calls it once per process to test
+    whether a remapped executable page stays executable. The call fails, Frida frees
+    address 0 (the `EXC_GUARD` above), reads the failure as "code changes must go
+    through a debugger" and issues `brk #1337` with no debugger attached (the
+    `EXC_BREAKPOINT` above).
+  - `deploy/patch_frida_agent.py` changes two instructions per architecture in
+    `frida-agent.dylib` (the test always answers "no debugger needed", and address 0 is
+    not freed). With it, on the copy with the guard off, Frida 17.31.0 attaches to
+    `adid` and `fairplayd.H2` and a read-only script runs; `akd` is unaffected.
+    **This is an arbitrary fix for one call in one Frida build, not a solution.** Not
+    tried on the unmodified kernel. `task_threads` (191) and, in `fairplayd.H2`,
+    `thread_terminate`, `thread_swap_exception_ports`, `mach_vm_region_recurse` and
+    others are still denied, so Frida features that need them may fail there; only
+    class enumeration was exercised.
+  - `accountsd`: `thread_resume` (247) is denied. Frida's injected start-up code
+    retries it (64 refusals logged) and the attach times out before the agent loads.
+    The process survives with a stuck thread; restart it (`killall -9 accountsd`).
+  - A general fix (the filter itself, in the research kernel of a test copy) is being
+    looked for. Not done.
 
 ## Not verified
 
