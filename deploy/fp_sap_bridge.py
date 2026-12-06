@@ -204,7 +204,7 @@ def main() -> int:
     ap.add_argument("--guest", required=True)
     ap.add_argument("--phone", required=True)
     ap.add_argument("--phone-process", default="accountsd")
-    ap.add_argument("--processes", default="accountsd,itunesstored,storekitd",
+    ap.add_argument("--processes", default="accountsd,appstored,amsengagementd,AppStore",
                     help="guest processes to bridge (comma separated)")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
@@ -253,7 +253,8 @@ def main() -> int:
 
     guest = mgr.add_remote_device(a.guest)
     work: "queue.Queue" = queue.Queue()
-    scripts = {}  # name -> script
+    scripts = {}   # name -> script (currently attached)
+    blocked = {}   # name -> reason (attach refused with a real error; do not retry)
 
     def make_handler(name):
         def on_message(m, _data):
@@ -267,44 +268,59 @@ def main() -> int:
                 work.put((name, pl))
         return on_message
 
-    names = [n.strip() for n in a.processes.split(",") if n.strip()]
-    for name in names:
-        gs = None
-        skip = None
-        for _ in range(20):  # some of these respawn lazily
-            try:
-                gs = guest.attach(name); break
-            except frida.ProcessNotFoundError:
-                time.sleep(0.5)
-            except Exception as e:  # attach refused/killed the process (e.g. anti-debug)
-                skip = e; break
-        if gs is None:
-            emit(f"[bridge] {name}: cannot attach, skipped ({skip if skip else 'not running'})")
-            continue
+    def on_detached(name):
+        def cb(reason, *_):
+            emit(f"[{name} detached] {reason}")
+            scripts.pop(name, None)  # let it re-attach when the process respawns
+        return cb
+
+    def attach_one(name: str) -> None:
+        if name in scripts or name in blocked:
+            return
+        try:
+            gs = guest.attach(name)
+        except frida.ProcessNotFoundError:
+            return  # not running yet; try again later
+        except Exception as e:  # attach refused/killed it (anti-debug) — stop retrying
+            blocked[name] = str(e)
+            emit(f"[bridge] {name}: cannot attach, will not retry ({e})")
+            return
         try:
             gsc = gs.create_script(GUEST_JS)
             gsc.on("message", make_handler(name))
-            gs.on("detached", (lambda nm: (lambda reason, *_: emit(f"[{nm} detached] {reason}")))(name))
+            gs.on("detached", on_detached(name))
             gsc.load()
             r = gsc.exports_sync.install(AMS)
         except Exception as e:
-            emit(f"[bridge] {name}: install failed: {e}")
-            continue
+            blocked[name] = str(e)
+            emit(f"[bridge] {name}: install failed, will not retry ({e})")
+            return
         if not r.get("ok"):
+            blocked[name] = r.get("why")
             emit(f"[bridge] {name}: {r.get('why')}")
-            continue
+            return
         scripts[name] = gsc
         emit(f"[bridge] {name}: {r['installed']} hooks")
-    if not scripts:
-        emit("[bridge] no guest process could be bridged")
-        return 1
-    emit(f"[bridge] guest {a.guest} -> phone {a.phone}: bridging {list(scripts)}. Try the sign-in once, Ctrl-C to stop")
 
+    names = [n.strip() for n in a.processes.split(",") if n.strip()]
+    for name in names:
+        attach_one(name)
+    if not scripts:
+        emit("[bridge] no guest process bridged yet; will keep trying as they start. Ctrl-C to stop")
+    else:
+        emit(f"[bridge] guest {a.guest} -> phone {a.phone}: bridging {list(scripts)}. Lazily-started "
+             f"processes are attached when they appear. Ctrl-C to stop")
+
+    tick = 0
     try:
         while True:
             try:
                 name, p = work.get(timeout=0.5)
             except queue.Empty:
+                tick += 1
+                if tick % 6 == 0:  # ~every 3s, pick up newly-started processes
+                    for n in names:
+                        attach_one(n)
                 continue
             try:
                 res = handle(p)
@@ -312,13 +328,14 @@ def main() -> int:
                 res = {"ok": False, "why": f"bridge: {e}"}
                 emit(f"[bridge] {name} {p.get('op')} failed: {e}")
             try:
-                scripts[name].post({"type": f"fp-{p['id']}", **res})
+                if name in scripts:
+                    scripts[name].post({"type": f"fp-{p['id']}", **res})
             except Exception as e:
                 emit(f"[bridge] reply to {name} failed: {e}")
     except KeyboardInterrupt:
         pass
     finally:
-        for gsc in scripts.values():
+        for gsc in list(scripts.values()):
             try:
                 gsc.unload()
             except Exception:

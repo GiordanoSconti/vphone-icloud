@@ -97,6 +97,8 @@ No firmware is distributed here, and the passcode is weaker than on a real iPhon
 | `deploy/run_bridge.sh`, `host/anisette-vsock-bridge/` | Host mint bridge in front of AnisetteMiddleware |
 | `deploy/trace_services.sh`, `objc_map.py`, `push_probe.sh`, `phone_push_token.py`, `catch_spawn.py` | Read-only diagnostics (runbook §3) |
 | `deploy/ams_anisette_trace.py` | Read-only trace of the App Store's Anisette path in guest `accountsd` (needs a guest where Frida can enter it, see `docs/STATUS.md`) |
+| `deploy/run_all.sh` | One launcher: starts mint bridge, akd agent and the store bridge in sequence, one Ctrl-C stops all. Never sets `SPOOF_*`/`POC_*`. See its header for `COMPONENTS` |
+| `deploy/bridge_ui.py` | Local web control panel (127.0.0.1): start/stop each bridge, status light (stopped/starting/ready/exited) and live log. Stdlib only; never sets `SPOOF_*`/`POC_*` |
 | `deploy/fp_sap_bridge.py`, `fp_sap_engine.py` | Mescal (FairPlay SAP) session bridge: forwards `AMSMescalFairPlay` from guest `accountsd` to the phone so store requests are signed by a real device. `fp_sap_engine.py` is the phone side and its self-tests (see `docs/STATUS.md`) |
 | `deploy/adi2_engine.py` | Read-only probe: the phone yields the store type 2 Anisette (`X-Apple-AMD`/`-AMD-M`); the bridge borrows these so the guest need not provision its own machine (see `docs/STATUS.md`) |
 | `deploy/fairplayd_activity.py` | Read-only: when guest `fairplayd` receives Mach messages or calls a driver (numbers and sizes only) |
