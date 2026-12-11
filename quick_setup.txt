@@ -9,7 +9,7 @@ launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
 launchctl list | grep -i frida
 
 
-Reload frida and services after unlock:
+Reload frida and services after unlock: (each SOCK is for a different VM)
 SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-jb/vphone.sock
 SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-adi/vphone.sock
 SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-guard/vphone.sock
@@ -30,7 +30,7 @@ nc -z -w3 192.168.0.96 27042 && echo "phone frida OK"
 Run bridges and agent:
 cd /Volumes/Untitled/Workspace/Mixed/VPhoneCliAKD
 edit ./deploy/absinthe_bridge.py change guest and iphone IP
-edit ./deploy/ change guest and iphone IP
+edit ./deploy/run_agent.sh change guest and iphone IP
 ./deploy/absinthe_bridge.sh 2>&1 | tee -i deploy/diag/absinthe.log
 ./deploy/run_bridge.sh
 ./deploy/run_agent.sh 2>&1 | tee -i deploy/diag/signin.log
