@@ -28,8 +28,8 @@
 +            VPhonePatchDeclaration(
 +                identifier: tweakDaemonAccountsd,
 +                title: "SystemHook in accountsd",
-+                summary: "The same for /usr/libexec/accountsd. Off by default.",
-+                target: .guestExecutable(path: "/usr/libexec/accountsd"),
++                summary: "The same for Accounts.framework's accountsd. Off by default.",
++                target: .guestExecutable(path: "/System/Library/Frameworks/Accounts.framework/accountsd"),
 +            ),
              VPhonePatchDeclaration(
                  identifier: ios16Keybag,
@@ -59,7 +59,7 @@
 +              path: "System/Library/PrivateFrameworks/AuthKit.framework/akd", preserveEntitlements: true,
 +              injectedDylibPath: "/usr/lib/SystemHook-vphone.dylib")
 +        machO(FirmwareGuestSystemPatchSet.tweakDaemonAccountsd,
-+              path: "usr/libexec/accountsd", preserveEntitlements: true,
++              path: "System/Library/Frameworks/Accounts.framework/accountsd", preserveEntitlements: true,
 +              injectedDylibPath: "/usr/lib/SystemHook-vphone.dylib")
          machO(
              FirmwareGuestSystemPatchSet.settingsRootRows,

@@ -1046,7 +1046,18 @@ static void ARInstallHooks(void) {
                                 (IMP *)&orig_fetchSignedDeviceInfo);
     }
 
+    // The XPC service's methods. Off unless the plist says hookXPCService=YES:
+    // the `completion` they receive on iOS 27.2 is not a block (akd died
+    // calling it twice on 2026-12-11, EXC_ARM_PAC_FAIL then a jump to
+    // 0xffffffff00000000), and a crash in akd under launchd is a crash loop
+    // once the tweak is injected at every start. The controller hooks above
+    // are the ones the Frida agent uses, and sign-in works on them alone.
+    // deploy/svc_completion_probe.py logs what that argument really is.
     Class svc = NSClassFromString(@"AKAnisetteProvisioningService");
+    if (svc && ![ARConfigDict()[@"hookXPCService"] boolValue]) {
+        ar_log(@"AKAnisetteProvisioningService hooks off (hookXPCService not set)");
+        svc = Nil;
+    }
     if (svc) {
         ARReplaceInstanceMethod(svc, NSSelectorFromString(@"attestationDataForDevice:withRequest:completion:"),
                                 (IMP)hooked_svcAttestDevice, (IMP *)&orig_svcAttestDevice);

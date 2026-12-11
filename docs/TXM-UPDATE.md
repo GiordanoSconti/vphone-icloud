@@ -198,6 +198,25 @@ Two local patches, one per reason:
   service, and `rm` of the marker plus a restart of the daemon puts the gate back
   without a rebuild.
 
+**Measured on 2026-12-12 (`akd_view_probe.py`):** `akd` has no `__RESTRICT` segment and
+its dyld policy is `0x17f` (every `DYLD_` variable allowed), so dyld is not the one
+refusing. `akd` and `accountsd` start through xpcproxy, and in the boots where the
+patched SystemHook was on disk the constructor did run in both (and in `amsaccountsd`).
+The running `akd`, though, is a **respawn** (`akd` exits once early in the boot) and that
+respawn takes a path neither hook sees: no xpcproxy line for its pid, no
+`DYLD_INSERT_LIBRARIES` at its exec. launchd's **global environment** covers that path:
+after `launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib` (root,
+system domain) a `launchctl kickstart -k system/com.apple.akd` gives an `akd` with
+SystemHook loaded. That is the route for every daemon, with no Mach-O touched; it does
+not survive a reboot yet (a bootstrap LaunchDaemon that runs the `setenv` at load is the
+plan). The load-command patch stays as the targeted alternative. Paths: `accountsd` is
+`/System/Library/Frameworks/Accounts.framework/accountsd`, not `/usr/libexec/accountsd`
+(the patch was corrected).
+
+Also measured: `vphone-vm` syncs the guest's hook dylibs with the bundle that **launches**
+the VM, so a launch from the old bundle puts the old SystemHook back
+(`SystemHook on disk is the patched build: False`); launch from the new one.
+
 The jbroot in this guest is `/private/var/containers/Bundle/Application/.jbroot-…`
 (SystemHook reads it from `VPHONE_JB_ROOT`; `/var/jb` is only its fallback and does
 not exist in a daemon's view). From the jailbroken shell `/var/jb` is that folder, so
@@ -273,8 +292,10 @@ unlocked: unlock it, then load them through the control socket as in
 
 ```bash
 # guest, over SSH (sshpass -p alpine ssh root@<guest-ip>)
+launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib   # reaches the respawns the hooks miss; lost at reboot
 touch /var/jb/.tweak-daemons        # the switch: SystemHook reads it at every process start
-killall akd accountsd               # launchd restarts them with the loader
+launchctl kickstart -k system/com.apple.akd         # respawn with the loader
+launchctl kickstart -k system/com.apple.accountsd
 grep -E "akd|accountsd" /var/mobile/Library/Caches/vphone-systemhook.log | tail -4
 ```
 
