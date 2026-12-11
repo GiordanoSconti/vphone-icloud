@@ -1,0 +1,466 @@
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Pipeline/FirmwarePipeline.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Pipeline/FirmwarePipeline.swift
+@@ -310,6 +310,43 @@ public final class FirmwarePipeline {
+         return true
+     }
+ 
++    /// Local addition (not upstream): ``patchKernelcacheFile(at:iOSBase:cloudOS:)``
++    /// for the TXM, used by `cfw update-txm`. Runs only the TXM component's
++    /// patchers, resolved and gated exactly as `patchAll` would, over one
++    /// file: a writable copy of the pristine `txm.iphoneos.research.im4p` from
++    /// `FirmwareOriginals`, left patched and re-wrapped in its own container.
++    /// Returns whether any patch applied; false leaves the file as it was.
++    @discardableResult
++    public func patchTXMFile(at url: URL, iOSBase: VPhoneVersion?, cloudOS: VPhoneVersion?) throws -> Bool {
++        baseProductVersion = iOSBase
++        cloudOSProductVersion = cloudOS
++        let plan = try resolvePlan(iOSBase: iOSBase, cloudOS: cloudOS)
++        resolvedPlan = plan
++        let gate = plan.map { VPhonePatchGate(plan: $0) } ?? .unrestricted
++        // As for the kernelcache: the TXM patchers take the gate, not files,
++        // so the VM directory stands in for the restore tree.
++        let components = try buildComponentList(restoreDir: vmDirectory, iOSBase: iOSBase, plan: plan, gate: gate)
++        let name = VPhoneFirmwareComponent.txm.rawValue
++        guard let txm = components.first(where: { $0.name == name }) else {
++            throw PatcherError.invalidFormat("this build has no TXM component to patch")
++        }
++        guard !txm.patcherFactories.isEmpty else {
++            // The preset turns every TXM patch off: the pristine TXM is
++            // already the wanted one.
++            return false
++        }
++        let payload = try loader.load(from: url)
++        let (patched, records) = try patchData(
++            payload,
++            componentName: name,
++            patcherFactories: txm.patcherFactories,
++            expectsPatches: expectsPatches(for: name, plan: plan),
++        )
++        guard !records.isEmpty else { return false }
++        try loader.save(patched, to: url)
++        return true
++    }
++
+     /// Patch every component in order, against the files under `restoreDir` and the
+     /// VM directory root.
+     ///
+--- a/VPhoneExecutable/VPhoneCommand/VPhoneCommand/Firmware/VPhoneCustomFirmwareInstaller.swift
++++ b/VPhoneExecutable/VPhoneCommand/VPhoneCommand/Firmware/VPhoneCustomFirmwareInstaller.swift
+@@ -55,12 +55,22 @@ struct VPhoneCustomFirmwareInstaller {
+         /// restore. The kernelcache is re-patched from the pristine copy in
+         /// FirmwareOriginals, so no restore tree or prior `fw patch` is needed.
+         case kernelUpdate
++        /// Local addition (not upstream). Only the Preboot TXM: replace its
++        /// IM4P with one re-patched from the VM's selection, keeping the
++        /// original IM4M, exactly as `kernelUpdate` does for the kernelcache
++        /// (the full install from an OTA already swaps the TXM this way). The
++        /// TXM is re-patched from the pristine copy in FirmwareOriginals. This
++        /// is how a TXM patch the preset leaves off, such as
++        /// `txm-exp-precheck_admission`, reaches an installed guest without
++        /// the erasing restore.
++        case txmUpdate
+ 
+         var summary: String {
+             switch self {
+             case .full: "CFW system install"
+             case .environmentOnly: "guest environment update"
+             case .kernelUpdate: "guest kernel update"
++            case .txmUpdate: "guest TXM update"
+             }
+         }
+     }
+@@ -153,6 +163,10 @@ struct VPhoneCustomFirmwareInstaller {
+             try runKernelUpdate()
+             return
+         }
++        if mode == .txmUpdate {
++            try runTXMUpdate()
++            return
++        }
+         // Ownership checks apply when the caller is known (SUDO_UID, which
+         // the Launchpad helper also sets). Plain root trusts its own files.
+         let invokingUser = VPhoneInvokingUser.current
+@@ -555,8 +569,8 @@ struct VPhoneCustomFirmwareInstaller {
+                 priorGuest = []
+             }
+             switch mode {
+-            case .kernelUpdate:
+-                break // handled by runKernelUpdate, never reached here
++            case .kernelUpdate, .txmUpdate:
++                break // handled by runKernelUpdate / runTXMUpdate, never reached here
+             case .full:
+                 guard let restore else {
+                     throw ValidationError("A full CFW install needs a prepared restore tree.")
+@@ -738,8 +752,8 @@ struct VPhoneCustomFirmwareInstaller {
+             }
+         case .environmentOnly:
+             print("[+] Guest environment updated; start the VM to pick it up")
+-        case .kernelUpdate:
+-            break // handled by runKernelUpdate
++        case .kernelUpdate, .txmUpdate:
++            break // handled by runKernelUpdate / runTXMUpdate
+         }
+     }
+ 
+@@ -920,6 +934,245 @@ struct VPhoneCustomFirmwareInstaller {
+         print("[+] Guest kernel updated; start the VM to boot the re-patched kernelcache")
+     }
+ 
++    /// Local addition (not upstream): the TXM's component name under Preboot's
++    /// `usr/standalone/firmware/FUD/`, where the restore personalizes it.
++    private static let prebootTXMComponent = "Ap,TrustedExecutionMonitor"
++
++    /// Local addition (not upstream). Replace only the Preboot TXM, keeping
++    /// every volume.
++    ///
++    /// The TXM the guest boots lives in Preboot as an IMG4
++    /// (`<boot folder>/usr/standalone/firmware/FUD/Ap,TrustedExecutionMonitor.img4`),
++    /// personalized by the restore like the kernelcache. The image4 bypass that
++    /// lets `runKernelUpdate` swap the kernelcache's IM4P under its signed IM4M
++    /// accepts a modified TXM payload the same way: the full install from an
++    /// OTA already replaces it so (`replacePayload(…, fourcc: "trxm")` in
++    /// `patchPreboot`). This swaps the TXM's payload and nothing else, so the
++    /// guest's data survives — a TXM change otherwise reaches an installed
++    /// guest only through the erasing restore.
++    ///
++    /// The disk plumbing is `runKernelUpdate`'s, repeated rather than shared so
++    /// that neither path can affect the other.
++    private func runTXMUpdate() throws {
++        let invokingUser = VPhoneInvokingUser.current
++        let callerUID = invokingUser?.uid
++        let bundleDirectory = try pinBundle(owner: callerUID)
++        let bundlePath = try bundleDirectory.path
++        let recordedPlan = readPatchPlan(in: bundleDirectory)
++        if Self.restoredCustomisedSystem(recordedPlan) {
++            throw Self.restoreImageRefusal(mode)
++        }
++
++        let disk = try openDiskImage(in: bundleDirectory, path: bundlePath, owner: callerUID)
++        let diskPath = (bundlePath as NSString).appendingPathComponent("Disk.img")
++        let busy = try VPhoneProcessRunner.runCapturing(
++            URL(fileURLWithPath: "/usr/sbin/lsof"), ["-t", "--", diskPath],
++        )
++        try Self.requireDiskUnused(lsofOutput: busy.stdout, rerun: "run the TXM update again")
++
++        let work = try makeWorkDirectory()
++        defer {
++            do { try removeWorkDirectory(work) } catch {
++                fputs("warning: left CFW work directory at \(work.url.path): \(error)\n", stderr)
++            }
++        }
++        try requireFreeSpace(at: [bundlePath, work.url.path])
++
++        let (patched, enabledTXMPatches) = try patchedTXMForUpdate(
++            in: bundleDirectory, path: bundlePath, owner: callerUID, work: work,
++        )
++
++        let image: URL
++        let cloned = try work.directory.clone(disk, to: "Disk.img")
++        if cloned {
++            image = work.file("Disk.img")
++        } else {
++            guard try bundleDirectory.refersTo("Disk.img", file: disk) else {
++                throw ValidationError("The VM disk image changed during the TXM update. Try again.")
++            }
++            image = try URL(fileURLWithPath: bundleDirectory.path).appendingPathComponent("Disk.img")
++        }
++
++        let attached = try tool(
++            "/usr/sbin/diskutil",
++            ["image", "attach", "-noMount", image.path],
++        )
++        let devices = attached.split(whereSeparator: \.isNewline).compactMap { line -> (device: String, type: String)? in
++            let fields = line.split(whereSeparator: \.isWhitespace)
++            guard fields.count >= 2, fields[0].hasPrefix("/dev/disk") else { return nil }
++            return (String(fields[0]), String(fields[1]))
++        }
++        let store = devices.first(where: { $0.type == "Apple_APFS" })?.device
++        let wholeDisk = devices.first(where: { $0.type == "GUID_partition_scheme" })?.device
++        let baseDisk = store.flatMap { device in
++            device.range(of: "s", options: .backwards).map { String(device[..<$0.lowerBound]) }
++        } ?? wholeDisk ?? devices.first?.device
++        guard let baseDisk, baseDisk.hasPrefix("/dev/disk") else {
++            if let range = attached.range(of: #"/dev/disk[0-9]+"#, options: .regularExpression) {
++                _ = try? tool("/usr/sbin/diskutil", ["unmountDisk", "force", String(attached[range])], quiet: true)
++                _ = try? tool("/usr/sbin/diskutil", ["eject", String(attached[range])], quiet: true)
++            }
++            throw ValidationError("Unable to attach the VM disk image. Try again.")
++        }
++        var diskAttached = true
++        defer {
++            if diskAttached,
++               (try? tool("/usr/sbin/diskutil", ["eject", baseDisk], quiet: true)) == nil
++            {
++                _ = try? tool("/usr/sbin/diskutil", ["unmountDisk", "force", baseDisk], quiet: true)
++                _ = try? tool("/usr/sbin/diskutil", ["eject", baseDisk], quiet: true)
++            }
++        }
++
++        let info = try tool("/usr/sbin/diskutil", ["info", "-plist", "\(baseDisk)s1"], quiet: true)
++        guard
++            let plist = try PropertyListSerialization.propertyList(from: Data(info.utf8), format: nil) as? [String: Any],
++            let container = plist["APFSContainerReference"] as? String,
++            container.hasPrefix("disk")
++        else {
++            throw ValidationError("Unable to read the VM disk image. Try again.")
++        }
++        let volumes = try containerVolumes(container, physicalStore: "\(baseDisk.dropFirst("/dev/".count))s1")
++        guard
++            let preboot = volumes.first(where: { ($0["Roles"] as? [String])?.contains("Preboot") == true }),
++            let device = preboot["DeviceIdentifier"] as? String
++        else {
++            throw ValidationError("Unable to find the VM's Preboot volume. Restore the VM, then install CFW again.")
++        }
++
++        print("[*] \(mode.summary.capitalized): \(bundle.lastPathComponent)")
++        let mount = work.file("preboot")
++        _ = try work.directory.directory("preboot", create: true, mode: 0o700)
++        var prebootMounted = false
++        defer {
++            if prebootMounted,
++               (try? tool("/sbin/umount", [mount.path], quiet: true)) == nil
++            {
++                _ = try? tool("/sbin/umount", ["-f", mount.path], quiet: true)
++            }
++        }
++        prebootMounted = true
++        try mountGuestVolume(device, at: mount)
++        let component = Self.prebootTXMComponent
++        let changed: Bool = try {
++            let root = try openGuestVolume("preboot", device: device, in: work)
++            // The one TXM, reached without a link anywhere on the way.
++            let candidates = try root.entries().compactMap { name -> String? in
++                let path = "\(name)/usr/standalone/firmware/FUD/\(component).img4"
++                guard (try? root.isDirectory(name)) == true, (try? root.isRegularFile(path)) == true else {
++                    return nil
++                }
++                return path
++            }
++            guard candidates.count == 1, let txm = candidates.first else {
++                throw ValidationError("Expected one TXM in the Preboot volume but found \(candidates.count). Restore the VM, then install CFW again.")
++            }
++            guard let meta = try root.status(txm), meta.st_mode & S_IFMT == S_IFREG else {
++                throw ValidationError("The Preboot TXM is missing or not a regular file. Restore the VM again.")
++            }
++            let current = try root.readData(txm)
++            guard let newBytes = try CustomFirmwarePostRestoreDeviceTree.firmwareReplacingPayload(
++                prebootIMG4: current, patchedComponent: patched, expectedFourcc: "trxm",
++            ) else {
++                print("  [.] Preboot TXM already matches the patched one — no change")
++                return false
++            }
++            let staged = work.file("txm.new")
++            try newBytes.write(to: staged)
++            try root.replaceFile(txm, fromFileAt: staged, mode: meta.st_mode & 0o7777, owner: (meta.st_uid, meta.st_gid))
++            print("  [+] Preboot TXM replaced (\(current.count) -> \(newBytes.count) bytes), manifest kept")
++            return true
++        }()
++
++        _ = try tool("/sbin/umount", [mount.path])
++        prebootMounted = false
++        _ = try tool("/usr/sbin/diskutil", ["eject", baseDisk], quiet: true)
++        diskAttached = false
++        // No snapshot rename: the TXM is read from Preboot, not from the System
++        // volume's root snapshot, so nothing on System changed.
++        if cloned, changed {
++            try work.directory.setOwner("Disk.img", uid: disk.owner, gid: disk.group)
++            try work.directory.setMode("Disk.img", disk.mode & 0o777)
++            try work.directory.rename("Disk.img", to: "Disk.img", in: bundleDirectory)
++        }
++        // Record the selected identifiers even when the bytes were already present.
++        recordKernelcacheReceipt(
++            enabled: enabledTXMPatches,
++            in: bundleDirectory,
++            owner: invokingUser.map { ($0.uid, $0.gid) },
++            component: .txm,
++            writer: "cfw update-txm",
++        )
++        print("[+] Guest TXM updated; start the VM to boot the re-patched TXM")
++    }
++
++    /// Local addition (not upstream). The patched TXM (an IM4P) to install
++    /// into Preboot, for the VM's current selection: `patchedKernelcacheForUpdate`
++    /// for the TXM.
++    ///
++    /// Preferred source: the pristine TXM in `FirmwareOriginals`, re-patched
++    /// here with the selection, so a `fw set-patches` made since the last
++    /// `fw patch` counts and no restore tree is needed. As for the kernelcache,
++    /// root re-patches only for a bundled preset; otherwise, or without
++    /// originals, the restore tree's TXM as `fw patch` last patched it is
++    /// installed. A VM with neither is refused.
++    private func patchedTXMForUpdate(
++        in bundleDirectory: VPhoneConfinedDirectory,
++        path bundlePath: String,
++        owner: uid_t?,
++        work: WorkDirectory,
++    ) throws -> (payload: Data, enabledTXMPatches: Set<String>) {
++        let plan = readPatchPlan(in: bundleDirectory)
++        let selection = (try? bundleDirectory.readData(VPhonePatchPresetStore.selectionFileName))
++            .flatMap { try? PropertyListDecoder().decode(VPhoneVirtualMachinePatchSelection.self, from: $0) }
++            ?? VPhoneVirtualMachinePatchSelection()
++        if let pristine = try firmwareOriginalsTXM(in: bundleDirectory),
++           let preset = VPhonePatchPresetStore.preset(
++               named: selection.presetIdentifier,
++               vmCopy: try? bundleDirectory.readData(VPhonePatchPresetStore.vmPresetFileName),
++           ),
++           !preset.patchSets.contains(where: {
++               if case .external = $0 {
++                   true
++               } else {
++                   false
++               }
++           })
++        {
++            try pristine.directory.copyFile(from: pristine.name, to: "txm.im4p", in: work.directory)
++            let copy = work.file("txm.im4p")
++            let pipeline = FirmwarePipeline(
++                vmDirectory: URL(fileURLWithPath: bundlePath, isDirectory: true),
++                // As for the kernelcache: the public firmware mode is JB, whose
++                // TXM patcher is TXMDevPatcher, the one that knows the
++                // pre-check admission.
++                variant: .jb,
++                verbose: true,
++                preset: preset,
++                blockedPatches: Set(selection.blockedPatches),
++                allowedPatches: Set(selection.allowedPatches),
++            )
++            let changed = try pipeline.patchTXMFile(
++                at: copy,
++                iOSBase: plan?.iOSBaseVersion.flatMap(VPhoneVersion.init),
++                cloudOS: plan?.cloudOSVersion.flatMap(VPhoneVersion.init),
++            )
++            print("  [*] TXM re-patched from \(VPhoneBundleOperations.firmwareOriginalsDirectoryName)"
++                + (changed ? "" : " (preset leaves every TXM patch off)"))
++            return try (Data(contentsOf: copy), Set(pipeline.resolvedPlan?.enabled ?? []))
++        }
++        if let restore = try? restoreTree(in: bundleDirectory, path: bundlePath, owner: owner),
++           let data = try? restore.readData(Self.restoreTreeTXMPath)
++        {
++            print("  [*] TXM taken from the restore tree (as `fw patch` last patched it)")
++            return (data, Set(plan?.enabledPatches ?? []))
++        }
++        throw ValidationError(
++            "No TXM to install: this VM has no \(VPhoneBundleOperations.firmwareOriginalsDirectoryName) copy of its TXM "
++                + "and no restore tree. Prepare and patch the firmware again (`fw prepare`, `fw patch`), then update the TXM again.",
++        )
++    }
++
+     /// The patched kernelcache (a bare IM4P) to install into Preboot, for the
+     /// VM's current selection.
+     ///
+@@ -1032,13 +1285,38 @@ struct VPhoneCustomFirmwareInstaller {
+         return nil
+     }
+ 
++    /// Local addition (not upstream): the TXM's path in a restore tree and in
++    /// its `FirmwareOriginals` mirror, as the pipeline's component list names it.
++    private static let restoreTreeTXMPath = "Firmware/txm.iphoneos.research.im4p"
++
++    /// Local addition (not upstream): the pristine TXM `fw patch` put aside,
++    /// found as `firmwareOriginalsKernelcache` finds the kernelcache.
++    private func firmwareOriginalsTXM(
++        in bundleDirectory: VPhoneConfinedDirectory,
++    ) throws -> (directory: VPhoneConfinedDirectory, name: String)? {
++        let originalsName = VPhoneBundleOperations.firmwareOriginalsDirectoryName
++        guard (try? bundleDirectory.isDirectory(originalsName)) == true,
++              let originals = try? bundleDirectory.directory(originalsName)
++        else { return nil }
++        for tree in (try? originals.entries()) ?? [] {
++            guard (try? originals.isDirectory(tree)) == true,
++                  let treeDir = try? originals.directory(tree),
++                  (try? treeDir.isRegularFile(Self.restoreTreeTXMPath)) == true
++            else { continue }
++            return (treeDir, Self.restoreTreeTXMPath)
++        }
++        return nil
++    }
++
+     /// Record the kernelcache part of the receipt with the kernel patches the
+     /// plan `fw patch` resolved. Best-effort, like `recordGuestReceipt`.
++    /// `writer` (local addition) names another verb for the receipt line.
+     private func recordKernelcacheReceipt(
+         enabled: Set<String>,
+         in bundleDirectory: VPhoneConfinedDirectory,
+         owner: (uid: uid_t, gid: gid_t)?,
+         component: VPhoneFirmwareComponent = .kernelcache,
++        writer: String? = nil,
+     ) {
+         let kernelPatches = FirmwarePatchSetCatalog.allDeclarations
+             .filter { $0.target == .firmware(component) && enabled.contains($0.identifier) }
+@@ -1050,7 +1328,7 @@ struct VPhoneCustomFirmwareInstaller {
+             receipt.record(
+                 component.rawValue,
+                 patches: kernelPatches,
+-                writer: component == .kernelcache ? "cfw update-kernel" : "cfw install (full OTA)",
++                writer: writer ?? (component == .kernelcache ? "cfw update-kernel" : "cfw install (full OTA)"),
+                 bundleVersion: bundleVersion,
+             )
+             try bundleDirectory.writeFile(
+@@ -1268,7 +1546,7 @@ struct VPhoneCustomFirmwareInstaller {
+     static func requiredFreeSpaceGiB(for mode: Mode) -> Int64 {
+         switch mode {
+         case .full: 50
+-        case .environmentOnly, .kernelUpdate: 10
++        case .environmentOnly, .kernelUpdate, .txmUpdate: 10
+         }
+     }
+ 
+--- a/VPhoneExecutable/VPhoneCommand/VPhoneCommand/Restore/VPhoneRestoreCommand.swift
++++ b/VPhoneExecutable/VPhoneCommand/VPhoneCommand/Restore/VPhoneRestoreCommand.swift
+@@ -233,6 +233,7 @@ struct VPhoneCustomFirmwareCommand: ParsableCommand {
+         subcommands: [
+             VPhoneCustomFirmwareInstallCommand.self,
+             VPhoneCustomFirmwareUpdateKernelCommand.self,
++            VPhoneCustomFirmwareUpdateTXMCommand.self, // local addition
+             VPhoneCustomFirmwareInstallRootCommand.self,
+             VPhoneCustomFirmwareUpdateEnvironmentCommand.self,
+             VPhoneCustomFirmwareFlipSnapshotCommand.self,
+@@ -441,6 +442,48 @@ struct VPhoneCustomFirmwareUpdateKernelCommand: ParsableCommand {
+     }
+ }
+ 
++/// Local addition (not upstream): `cfw update-kernel` for the TXM.
++struct VPhoneCustomFirmwareUpdateTXMCommand: ParsableCommand {
++    static let configuration = CommandConfiguration(
++        commandName: "update-txm",
++        abstract: "Replace an installed VM's Preboot TXM without erasing its data (VM must be off; local addition)",
++        discussion: """
++        Replaces the TXM the guest boots with one re-patched from the VM's
++        current selection, keeping every volume. The booting TXM lives in
++        Preboot as an IMG4 beside the kernelcache; iBoot accepts a modified
++        IM4P under the original signed IM4M — the same image4 bypass
++        `cfw update-kernel` relies on, and the one a full install from an OTA
++        already uses to swap the TXM — so this replaces the TXM's payload and
++        nothing else. No volume is reformatted, so the guest's data survives.
++
++        Meant for a TXM patch the preset leaves off, such as
++        `txm-exp-precheck_admission`: select it with `fw set-patches <vm>
++        --allow txm-exp-precheck_admission`, then run this. The TXM is
++        re-patched from the pristine copy kept in FirmwareOriginals, so no
++        restore tree and no prior `fw patch` is needed. Needs root, and the VM
++        must be powered off. Try it on a clone first: a TXM that does not boot
++        leaves the VM unbootable until it is restored.
++        """,
++    )
++
++    @OptionGroup var lib: VPhoneLibraryOption
++    @Argument(help: "VM name") var name: String?
++    @Option(name: .customLong("work-parent"), help: "Root-owned private CFW temporary directory")
++    var workParent = VPhoneCustomFirmwareInstaller.defaultWorkParent
++
++    func run() throws {
++        let name = try VPhoneVirtualMachineSelection.resolveExisting(name, in: lib.library)
++        let bundle = try lib.library.bundle(named: name)
++        let code = try VPhoneCustomFirmwareInstaller.elevate(
++            bundle: bundle.url,
++            resources: VPhoneResources.resolve(),
++            mode: .txmUpdate,
++            workParent: workParent,
++        )
++        throw ExitCode(code)
++    }
++}
++
+ struct VPhoneCustomFirmwareUpdateEnvironmentCommand: ParsableCommand {
+     static let configuration = CommandConfiguration(
+         commandName: "update-environment",
