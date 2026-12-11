@@ -1,7 +1,8 @@
-# TXM pre-check admission on an installed guest (`cfw update-txm`)
+# TXM pre-check admission: a new VM, or an installed guest (`cfw update-txm`)
 
-Status (2026-12-11): patch written against vphone-cli 2.19.0 and checked to apply
-cleanly; first build and first run on a clone pending.
+Status (2026-12-11): the new-VM route (A) uses stock vphone-cli 2.19.0. The in-place
+route (B) needs `host/vphone-cli-update-txm.patch`, written against 2.19.0 and checked
+to apply cleanly; first build and first run on a clone pending.
 
 ## Why
 
@@ -34,7 +35,63 @@ What the patch touches:
 | `VPhoneCommand/Firmware/VPhoneCustomFirmwareInstaller.swift` | mode `.txmUpdate`, `runTXMUpdate()`, `patchedTXMForUpdate()`, `firmwareOriginalsTXM()` |
 | `VPhoneCommand/Restore/VPhoneRestoreCommand.swift` | the `cfw update-txm` subcommand |
 
-## 1. Build vphone-cli with the patch
+## Two routes
+
+- **A. A new VM** restored with the patch selected. Stock vphone-cli 2.19.0 is enough,
+  because the restore writes the TXM. Costs a restore: the guest starts empty (no
+  bootstrap, no `frida-server`, no Apple ID, no passcode).
+- **B. An installed guest (a clone)** switched in place with `cfw update-txm`. Keeps
+  everything the guest has; needs the local patch, built once.
+
+## A. A new VM restored with the patch
+
+`VPHONE_LIBRARY_ROOT` is the folder that directly contains the VM folders
+(`…/machines`). Use the same iPhone and cloudOS IPSWs as the existing guest (they are in
+`~/.vphone/ipsws` or `$VPHONE_ROOT/ipsws`); `cli` is the `vphone-cli` of the build you
+use. `fw set-patches` on a VM that is not installed yet is read by the steps that build
+it, so it goes right after `vm new`. The manual flow has no template and starts the
+guest at Setup Assistant.
+
+```bash
+export VPHONE_LIBRARY_ROOT=/Volumes/vphone-lib/vphone-data/machines
+cli=<VPhone.bundle>/Contents/MacOS/vphone-cli
+
+"$cli" vm new labphone-txm
+"$cli" fw set-patches labphone-txm --preset standard --allow txm-exp-precheck_admission
+"$cli" fw prepare labphone-txm --iphone-source <iPhone.ipsw> --cloudos-source <cloudOS.ipsw>
+"$cli" fw patch labphone-txm            # the TXM log must show txm-exp-precheck_admission
+"$cli" vm launch labphone-txm --dfu &
+"$cli" restore labphone-txm             # needs network for the ticket
+"$cli" vm stop labphone-txm
+sudo "$cli" cfw install labphone-txm -l "$VPHONE_LIBRARY_ROOT"
+"$cli" vm launch labphone-txm
+"$cli" fw patches labphone-txm          # TXM: precheck_admission, writer "restore"
+```
+
+With Launchpad the same is one command, which also installs the package environment:
+
+```bash
+vphone-launchpad-cli vm create labphone-txm --no-template --allow txm-exp-precheck_admission --bootstrap
+```
+
+Then the guest environment, as for the existing guest:
+
+1. VM window: **Apps › Install Bootstrap…** → `roothide`; in Irisin, repository OwnGoal
+   Packages → `owngoal-bootstrap-vphone` → *Bootstrap Install* (`--bootstrap roothide`
+   on `vm create`, or `--bootstrap` on the Launchpad CLI, does this).
+2. Over SSH: ElleKit and the `frida-server` 17.31.0 deb; add `-l` and `0.0.0.0` to
+   `ProgramArguments` in `/var/jb/Library/LaunchDaemons/re.frida.server.plist`, then
+   `launchctl load -w` (runbook §1.4). The new guest's address may differ from
+   `192.168.64.10`: check `nc -z -w3 <guest-ip> 27042`.
+3. Optional, only if Frida must enter `adid`/`accountsd` there too:
+   `VPHONE_EXC_GUARD_27=1 VPHONE_MIG_FILTER_OFF=1 sudo -E "$cli" cfw update-kernel labphone-txm -l "$VPHONE_LIBRARY_ROOT"`.
+   Passcode: `docs/PASSCODE.md`, unchanged.
+
+Then [the tweak](#then-the-tweak).
+
+## B. An installed guest, without a restore: `cfw update-txm`
+
+### B.1 Build vphone-cli with the patch
 
 In the vphone-cli 2.19.0 sources (the other local patches in `host/` touch different
 files and can stay applied):
@@ -59,7 +116,7 @@ sudo "$bundle/Contents/MacOS/vphone-escalator" allow "$bundle/Contents/MacOS/vph
 If `cfw --help` does not list `update-txm`, the binary being run is an older build
 (another bundle, or the sources were built before the patch was applied).
 
-## 2. Clone the guest and switch its TXM
+### B.2 Clone the guest and switch its TXM
 
 `VPHONE_LIBRARY_ROOT` is the folder that directly contains the VM folders
 (`…/machines`). The VM must be off. Work on a clone: a TXM that does not boot leaves
@@ -90,7 +147,7 @@ The TXM is re-patched from the pristine copy with the clone's whole selection, s
 remap their own `__TEXT` (anti-tamper) stop working on that guest. `akd`, Settings and
 the daemons do not care.
 
-## 3. Then the tweak
+## Then the tweak
 
 With the Frida agent (`deploy/run_agent.sh`) **stopped** — it hooks the same AuthKit
 methods in `akd`:
