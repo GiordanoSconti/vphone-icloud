@@ -1,6 +1,6 @@
 --- a/VPhoneGuestComponents/SystemHook/SystemHook-vphone.c
 +++ b/VPhoneGuestComponents/SystemHook/SystemHook-vphone.c
-@@ -65,6 +65,36 @@ static int vpIsWebKitGPUProcess(const char *path) {
+@@ -65,6 +65,53 @@ static int vpIsWebKitGPUProcess(const char *path) {
      return vpPathHasSuffix(path, "/com.apple.WebKit.GPU");
  }
  
@@ -21,12 +21,29 @@
 +// signatures for every daemon it starts.
 +#define VP_TWEAK_DAEMONS_MARKER ".tweak-daemons"
 +
++// Local addition (not upstream): the bootstrap root for a process the hooks
++// did not spawn. launchd respawns some daemons (akd among them) by a path
++// neither launchdhook nor xpcproxy's SystemHook sees, so VPHONE_JB_ROOT is
++// unset there, and under RootHide /var/jb exists only in a jailbroken
++// process's view. Fall back to the one name vphoned installs RootHide
++// under, as launchdhook's vpFindJBRoot does.
++#define VP_ROOTHIDE_ROOT "/private/var/containers/Bundle/Application/.jbroot-000114514191980C"
++
++static const char *vpBootstrapRoot(void) {
++    const char *root = getenv("VPHONE_JB_ROOT");
++    if (root && *root)
++        return root;
++    if (access("/var/jb/usr/lib", F_OK) == 0)
++        return "/var/jb";
++    if (access(VP_ROOTHIDE_ROOT "/usr/lib", F_OK) == 0)
++        return VP_ROOTHIDE_ROOT;
++    return "/var/jb";
++}
++
 +static int vpTweakDaemonsEnabled(void) {
 +    static int enabled = -1;
 +    if (enabled < 0) {
-+        const char *root = getenv("VPHONE_JB_ROOT");
-+        if (!root || !*root)
-+            root = "/var/jb";
++        const char *root = vpBootstrapRoot();
 +        char marker[PATH_MAX];
 +        int used = snprintf(marker, sizeof(marker), "%s/%s", root, VP_TWEAK_DAEMONS_MARKER);
 +        enabled = used > 0 && (size_t)used < sizeof(marker) && access(marker, F_OK) == 0;
@@ -37,7 +54,7 @@
  static int vpIsInjectionTarget(const char *path) {
      if (!path)
          return 0;
-@@ -276,7 +306,8 @@ __attribute__((constructor)) static void vpLogProcess(void) {
+@@ -276,7 +323,8 @@ __attribute__((constructor)) static void vpLogProcess(void) {
      vpInBootstrap = vpIsBootstrapPath(path, getenv("VPHONE_JB_ROOT"));
  
      // Every process loads this hook; only the ones it acts on are logged.
@@ -47,7 +64,7 @@
                   ? vpOpenLog("vphone-systemhook.log")
                   : -1;
      if (fd >= 0) {
-@@ -332,7 +363,9 @@ __attribute__((constructor)) static void vpLogProcess(void) {
+@@ -332,7 +380,9 @@ __attribute__((constructor)) static void vpLogProcess(void) {
      // Settings builds its follow-up section.
      if (vpIsPreferences(path))
          vpLoadLibrary("prefs-fix", VP_PREFS_FIX);
@@ -58,3 +75,16 @@
          return;
      // Every app gets the sign-in suppressor; it self-gates on the sign-in
      // presentation classes being present (daemons are excluded by the app gate
+@@ -343,9 +393,9 @@ __attribute__((constructor)) static void vpLogProcess(void) {
+         vpLoadLibrary("attitude-hook", VP_ATTITUDE_HOOK);
+     if (vpIsAppPath(path) && dlopen(VP_AVFOUNDATION, RTLD_LAZY | RTLD_NOLOAD))
+         vpLoadLibrary("camera-hook", VP_CAMERA_APP_HOOK);
+-    const char *root = getenv("VPHONE_JB_ROOT");
+-    if (!root || !*root)
+-        root = "/var/jb";
++    // Local addition (not upstream): vpBootstrapRoot() in place of the env
++    // variable alone, for the respawned daemons that have none.
++    const char *root = vpBootstrapRoot();
+     char loader[PATH_MAX];
+     int used = snprintf(loader, sizeof(loader), "%s/usr/lib/TweakLoader.dylib", root);
+     if (used <= 0 || (size_t)used >= sizeof(loader))

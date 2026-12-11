@@ -209,7 +209,12 @@ after `launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib` 
 system domain) a `launchctl kickstart -k system/com.apple.akd` gives an `akd` with
 SystemHook loaded. That is the route for every daemon, with no Mach-O touched; it does
 not survive a reboot yet (a bootstrap LaunchDaemon that runs the `setenv` at load is the
-plan). The load-command patch stays as the targeted alternative. Paths: `accountsd` is
+plan). The same respawn has no `VPHONE_JB_ROOT` either, and under RootHide `/var/jb` exists
+only in a jailbroken process's view, so SystemHook would look for the marker and the
+TweakLoader in a folder a daemon cannot see: set `VPHONE_JB_ROOT` globally as well, and the
+SystemHook patch now falls back to the one name vphoned installs RootHide under
+(`vpBootstrapRoot()`: the variable, then `/var/jb`, then `.jbroot-000114514191980C`). The
+load-command patch stays as the targeted alternative. Paths: `accountsd` is
 `/System/Library/Frameworks/Accounts.framework/accountsd`, not `/usr/libexec/accountsd`
 (the patch was corrected).
 
@@ -293,6 +298,7 @@ unlocked: unlock it, then load them through the control socket as in
 ```bash
 # guest, over SSH (sshpass -p alpine ssh root@<guest-ip>)
 launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib   # reaches the respawns the hooks miss; lost at reboot
+launchctl setenv VPHONE_JB_ROOT /private/var/containers/Bundle/Application/.jbroot-000114514191980C
 touch /var/jb/.tweak-daemons        # the switch: SystemHook reads it at every process start
 launchctl kickstart -k system/com.apple.akd         # respawn with the loader
 launchctl kickstart -k system/com.apple.accountsd
