@@ -46,6 +46,58 @@ function contains(path, needle) {
     return false;
   } catch (e) { return 'unreadable: ' + e.message; }
 }
+// A fixed-size, NUL-padded C string field.
+function cstr(p, max) {
+  const b = new Uint8Array(p.readByteArray(max));
+  let out = '';
+  for (let i = 0; i < b.length && b[i] !== 0; i++) out += String.fromCharCode(b[i]);
+  return out;
+}
+function safely(label, fn) {
+  try { return fn(); } catch (e) { return label + ' failed: ' + e.message; }
+}
+// Why dyld may refuse DYLD_INSERT_LIBRARIES in this process.
+function mainSegments() {
+  const main = Process.enumerateModules()[0];
+  const base = main.base;
+  const ncmds = base.add(16).readU32();
+  let p = base.add(32);
+  const names = [];
+  for (let i = 0; i < ncmds; i++) {
+    const cmd = p.readU32(), size = p.add(4).readU32();
+    if (cmd === 0x19) names.push(cstr(p.add(8), 16)); // LC_SEGMENT_64, segname[16], NUL-padded
+    p = p.add(size);
+  }
+  return { path: main.path, segments: names };
+}
+function execTimeEnv(needle) {
+  // sysctl KERN_PROCARGS2: the environment the kernel copied at exec, before
+  // dyld pruned anything.
+  const sysctl = new NativeFunction(sym('sysctl'), 'int', ['pointer', 'uint', 'pointer', 'pointer', 'pointer', 'size_t']);
+  const mib = Memory.alloc(12);
+  mib.writeInt(1); mib.add(4).writeInt(49); mib.add(8).writeInt(Process.id); // CTL_KERN, KERN_PROCARGS2, pid
+  const sizeP = Memory.alloc(8);
+  if (sysctl(mib, 3, NULL, sizeP, NULL, 0) !== 0) return 'sysctl size failed';
+  const size = sizeP.readU64().toNumber();
+  const buf = Memory.alloc(size);
+  sizeP.writeU64(size);
+  if (sysctl(mib, 3, buf, sizeP, NULL, 0) !== 0) return 'sysctl read failed';
+  const bytes = new Uint8Array(buf.readByteArray(size));
+  let text = '';
+  for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+  const at = text.indexOf(needle);
+  if (at < 0) return 'absent';
+  const end = text.indexOf('\0', at);
+  return text.substring(at, end < 0 ? text.length : end);
+}
+function dyldPolicy() {
+  const f = sym('amfi_check_dyld_policy_self');
+  if (!f) return 'symbol not found';
+  const fn = new NativeFunction(f, 'int', ['uint64', 'pointer']);
+  const out = Memory.alloc(8);
+  const rc = fn(0, out);
+  return rc === 0 ? '0x' + out.readU64().toString(16) : 'rc=' + rc;
+}
 rpc.exports = {
   report() {
     // SystemHook takes the bootstrap root from VPHONE_JB_ROOT (the real jbroot
@@ -73,6 +125,9 @@ rpc.exports = {
       rootFromEnv: env('VPHONE_JB_ROOT') !== null,
       dyldInsert: env('DYLD_INSERT_LIBRARIES'),
       loadedHookModules: mods,
+      mainSegments: safely('segments', mainSegments),
+      insertAtExec: safely('procargs', () => execTimeEnv('DYLD_INSERT_LIBRARIES=')),
+      dyldPolicy: safely('dyld policy', dyldPolicy),
       files: seen,
       systemHookIsPatchedBuild: contains(paths.systemHook, '.tweak-daemons'),
       systemhookLog: tail('/var/mobile/Library/Caches/vphone-systemhook.log', 12),
@@ -107,7 +162,16 @@ def main():
 
     print(f"[probe] {a.process} pid={r['pid']}")
     print(f"[probe] bootstrap root: {r['root']} ({'VPHONE_JB_ROOT' if r['rootFromEnv'] else 'fallback, env unset'})")
-    print(f"[probe] DYLD_INSERT_LIBRARIES in {a.process}: {r['dyldInsert'] or 'unset'}")
+    print(f"[probe] DYLD_INSERT_LIBRARIES now (environ, after dyld's pruning): {r['dyldInsert'] or 'unset'}")
+    print(f"[probe] DYLD_INSERT_LIBRARIES at exec (KERN_PROCARGS2): {r['insertAtExec']}")
+    print(f"[probe] amfi_check_dyld_policy_self in {a.process}: {r['dyldPolicy']}  (0x17f = every DYLD_ variable allowed)")
+    ms = r['mainSegments']
+    if isinstance(ms, dict):
+        segs = ms['segments']
+        print(f"[probe] segments of {ms['path']}: {' '.join(segs)}")
+        print(f"[probe] __RESTRICT segment (makes dyld ignore DYLD_ variables): {'YES' if any('RESTRICT' in x.upper() for x in segs) else 'no'}")
+    else:
+        print(f"[probe] segments: {ms}")
     print(f"[probe] hook modules loaded in {a.process}: {r['loadedHookModules'] or 'none'}")
     print(f"[probe] SystemHook on disk is the patched build (has '.tweak-daemons'): {r['systemHookIsPatchedBuild']}")
     print("[probe] files, as akd sees them:")
