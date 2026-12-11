@@ -1,0 +1,60 @@
+--- a/VPhoneGuestComponents/SystemHook/SystemHook-vphone.c
++++ b/VPhoneGuestComponents/SystemHook/SystemHook-vphone.c
+@@ -65,6 +65,36 @@ static int vpIsWebKitGPUProcess(const char *path) {
+     return vpPathHasSuffix(path, "/com.apple.WebKit.GPU");
+ }
+ 
++// Local addition (not upstream): system-wide tweak injection, as Dopamine's
++// systemhook does it. Upstream loads the bootstrap's TweakLoader only in apps
++// and bootstrap processes. With the marker file below present in the
++// bootstrap root (`touch /var/jb/.tweak-daemons`), every process that reaches
++// the app gate takes the loader too, launchd daemons included, and ElleKit's
++// plist filters decide which tweak loads where. The marker is the switch and
++// the way back (`rm` it, restart the daemons): a tweak that crashes a daemon
++// crash-loops a launchd service. The exclusions above the gate (xpcproxy,
++// PID 1, vphoned, logd, notifyd, usermanagerd, DISABLE_TWEAKS and safe mode)
++// stay. VPhoneCliAKD needs this for akd and accountsd (docs/TXM-UPDATE.md
++// there); the force-admit TXM (txm-exp-precheck_admission) has to be in
++// place too, or the tweak's pages never become executable in those hosts.
++// Read once per process; the spawn-side bookkeeping (vpIsInjectionTarget) is
++// left as upstream has it, so a root spawner does not walk the tweak
++// signatures for every daemon it starts.
++#define VP_TWEAK_DAEMONS_MARKER ".tweak-daemons"
++
++static int vpTweakDaemonsEnabled(void) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *root = getenv("VPHONE_JB_ROOT");
++        if (!root || !*root)
++            root = "/var/jb";
++        char marker[PATH_MAX];
++        int used = snprintf(marker, sizeof(marker), "%s/%s", root, VP_TWEAK_DAEMONS_MARKER);
++        enabled = used > 0 && (size_t)used < sizeof(marker) && access(marker, F_OK) == 0;
++    }
++    return enabled;
++}
++
+ static int vpIsInjectionTarget(const char *path) {
+     if (!path)
+         return 0;
+@@ -276,7 +306,8 @@ __attribute__((constructor)) static void vpLogProcess(void) {
+     vpInBootstrap = vpIsBootstrapPath(path, getenv("VPHONE_JB_ROOT"));
+ 
+     // Every process loads this hook; only the ones it acts on are logged.
+-    int fd = vpInXPCProxy || vpInBootstrap || vpIsAppPath(path) || vpIsCameraDaemon(path) || vpIsMotionDaemon(path)
++    int fd = vpInXPCProxy || vpInBootstrap || vpIsAppPath(path) || vpIsCameraDaemon(path) || vpIsMotionDaemon(path) ||
++                     vpTweakDaemonsEnabled()
+                  ? vpOpenLog("vphone-systemhook.log")
+                  : -1;
+     if (fd >= 0) {
+@@ -332,7 +363,9 @@ __attribute__((constructor)) static void vpLogProcess(void) {
+     // Settings builds its follow-up section.
+     if (vpIsPreferences(path))
+         vpLoadLibrary("prefs-fix", VP_PREFS_FIX);
+-    if (!vpInBootstrap && !vpIsAppPath(path))
++    // Local addition (not upstream): with the marker, daemons pass the app
++    // gate too. Everything below that is app-only still asks vpIsAppPath.
++    if (!vpInBootstrap && !vpIsAppPath(path) && !vpTweakDaemonsEnabled())
+         return;
+     // Every app gets the sign-in suppressor; it self-gates on the sign-in
+     // presentation classes being present (daemons are excluded by the app gate

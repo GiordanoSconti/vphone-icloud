@@ -15,6 +15,46 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#if __has_include(<ptrauth.h>)
+#include <ptrauth.h>
+#endif
+
+// Block invoke pointers are signed on arm64e. The reply blocks of akd's
+// anisette XPC service carry a signature that neither the block-call
+// convention (IA key, address of the invoke field) nor the plain
+// function-pointer convention authenticates: invoking them as blocks killed
+// akd with EXC_ARM_PAC_FAIL in __hooked_svcAttestReqData_block_invoke
+// (2026-12-11, first run of the tweak inside akd). The Frida agent strips the
+// signature and signs the pointer again as a plain function pointer before
+// the call (agent.js, callBlock: `.strip().sign()`); these helpers do the
+// same, and every completion the hooks receive goes through them. On a block
+// of the ordinary kind the round trip is harmless.
+struct ARBlockLayout { void *isa; int flags; int reserved; void *invoke; };
+
+static void *ARBlockInvoke(id block) {
+    if (!block) return NULL;
+    void *invoke = ((struct ARBlockLayout *)(__bridge void *)block)->invoke;
+#if __has_feature(ptrauth_calls)
+    invoke = ptrauth_strip(invoke, ptrauth_key_asia);
+    invoke = ptrauth_sign_unauthenticated(invoke, ptrauth_key_asia, 0);
+#endif
+    return invoke;
+}
+
+static void ARCallBlockObjErr(id block, id obj, NSError *err) {
+    void (*fn)(id, id, NSError *) = (void (*)(id, id, NSError *))ARBlockInvoke(block);
+    if (fn) fn(block, obj, err);
+}
+
+static void ARCallBlockErr(id block, NSError *err) {
+    void (*fn)(id, NSError *) = (void (*)(id, NSError *))ARBlockInvoke(block);
+    if (fn) fn(block, err);
+}
+
+static void ARCallBlockBoolErr(id block, BOOL value, NSError *err) {
+    void (*fn)(id, BOOL, NSError *) = (void (*)(id, BOOL, NSError *))ARBlockInvoke(block);
+    if (fn) fn(block, value, err);
+}
 
 #define LOG_PATH "/var/mobile/Library/Caches/anisette_remote.log"
 #define CONFIG_PATH "/Library/Preferences/com.vphone.anisette-remote.plist"
@@ -449,7 +489,7 @@ static void hooked_anisetteDataWithCompletion(id self, SEL _cmd, id completion) 
     if (s.mdM.length && completion) {
         id made = ARMakeAnisetteData(s);
         ar_log(@"anisetteDataWithCompletion: short-circuit remote data=%@", made ? @"yes" : @"nil");
-        ((ARAnisetteCompletion)completion)(made, nil);
+        ARCallBlockObjErr(completion, made, nil);
         return;
     }
     if (orig_anisetteDataWithCompletion) orig_anisetteDataWithCompletion(self, _cmd, completion);
@@ -460,7 +500,7 @@ static void hooked_anisetteDataForURLRequestCompletion(id self, SEL _cmd, id req
     ar_log(@"anisetteDataForURLRequest:completion: invoked host=%@", [request URL].host);
     if (s.mdM.length && completion) {
         id made = ARMakeAnisetteData(s);
-        ((ARAnisetteCompletion)completion)(made, nil);
+        ARCallBlockObjErr(completion, made, nil);
         return;
     }
     if (orig_anisetteDataForURLRequestCompletion)
@@ -472,7 +512,7 @@ static void hooked_fetchAnisetteCompletion(id self, SEL _cmd, BOOL provision, id
     ar_log(@"fetchAnisetteDataAndProvisionIfNecessary:withCompletion: provision=%d", (int)provision);
     if (s.mdM.length && completion) {
         id made = ARMakeAnisetteData(s);
-        ((ARAnisetteCompletion)completion)(made, nil);
+        ARCallBlockObjErr(completion, made, nil);
         return;
     }
     if (orig_fetchAnisetteCompletion) orig_fetchAnisetteCompletion(self, _cmd, provision, completion);
@@ -483,7 +523,7 @@ static void hooked_fetchAnisetteCompletionInternal(id self, SEL _cmd, BOOL provi
     ar_log(@"_fetchAnisetteDataAndProvisionIfNecessary:withCompletion: provision=%d", (int)provision);
     if (s.mdM.length && completion) {
         id made = ARMakeAnisetteData(s);
-        ((ARAnisetteCompletion)completion)(made, nil);
+        ARCallBlockObjErr(completion, made, nil);
         return;
     }
     if (orig_fetchAnisetteCompletionInternal)
@@ -494,7 +534,7 @@ static void hooked_provisionWithCompletion(id self, SEL _cmd, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(YES);
     if (s.mdM.length) {
         ar_log(@"provisionWithCompletion: short-circuit (remote MD-M)");
-        if (completion) ((ARErrOnlyCompletion)completion)(nil);
+        if (completion) ARCallBlockErr(completion, nil);
         return;
     }
     if (orig_provisionWithCompletion) orig_provisionWithCompletion(self, _cmd, completion);
@@ -631,12 +671,12 @@ static void hooked_signingHeadersForRequest(id self, SEL _cmd, id request, id co
             headers = ARMergeAnisetteIntoHeaders(headers, s);
             ar_log(@"signingHeadersForRequest: overlaid remote anisette");
         }
-        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+        if (completion) ARCallBlockObjErr(completion, headers, err);
     };
     if (orig_signingHeadersForRequest)
         orig_signingHeadersForRequest(self, _cmd, request, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_absintheSignatureForData(id self, SEL _cmd, id data, id completion) {
@@ -645,12 +685,12 @@ static void hooked_absintheSignatureForData(id self, SEL _cmd, id data, id compl
     ARObjErrCompletion wrapped = ^(id sig, NSError *err) {
         ar_log(@"absintheSignatureForData done: %@ err=%@",
                ARDescribeObj(sig), ARDescribeObj(err));
-        if (completion) ((ARObjErrCompletion)completion)(sig, err);
+        if (completion) ARCallBlockObjErr(completion, sig, err);
     };
     if (orig_absintheSignatureForData)
         orig_absintheSignatureForData(self, _cmd, data, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_signCtrlAttestation(id self, SEL _cmd, id request, id completion) {
@@ -659,12 +699,12 @@ static void hooked_signCtrlAttestation(id self, SEL _cmd, id request, id complet
            [request URL].host);
     ARObjErrCompletion wrapped = ^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "signCtrl.attestationDataForRequest", err);
-        if (completion) ((ARObjErrCompletion)completion)(data, err);
+        if (completion) ARCallBlockObjErr(completion, data, err);
     };
     if (orig_signCtrlAttestation)
         orig_signCtrlAttestation(self, _cmd, request, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_attestReqCompletion(id self, SEL _cmd, id request, id completion) {
@@ -672,12 +712,12 @@ static void hooked_attestReqCompletion(id self, SEL _cmd, id request, id complet
     ar_log(@"attestationDataForRequest:completion: host=%@", [request URL].host);
     ARObjErrCompletion wrapped = ^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "attestationDataForRequest:completion", err);
-        if (completion) ((ARObjErrCompletion)completion)(data, err);
+        if (completion) ARCallBlockObjErr(completion, data, err);
     };
     if (orig_attestReqCompletion)
         orig_attestReqCompletion(self, _cmd, request, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_attestReqDataCompletion(id self, SEL _cmd, id reqData, id completion) {
@@ -685,12 +725,12 @@ static void hooked_attestReqDataCompletion(id self, SEL _cmd, id reqData, id com
     ar_log(@"attestationDataForRequestData:completion: %@", ARDescribeObj(reqData));
     ARObjErrCompletion wrapped = ^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "attestationDataForRequestData:completion", err);
-        if (completion) ((ARObjErrCompletion)completion)(data, err);
+        if (completion) ARCallBlockObjErr(completion, data, err);
     };
     if (orig_attestReqDataCompletion)
         orig_attestReqDataCompletion(self, _cmd, reqData, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static id hooked_attestReqDataError(id self, SEL _cmd, id reqData, NSError **error) {
@@ -708,12 +748,12 @@ static void hooked_attestPeerCompletion(id self, SEL _cmd, id request, id comple
     ar_log(@"fetchPeerAttestationDataForRequest: host=%@", [request URL].host);
     ARObjErrCompletion wrapped = ^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "fetchPeerAttestationDataForRequest", err);
-        if (completion) ((ARObjErrCompletion)completion)(data, err);
+        if (completion) ARCallBlockObjErr(completion, data, err);
     };
     if (orig_attestPeerCompletion)
         orig_attestPeerCompletion(self, _cmd, request, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_fetchSignedDeviceInfo(id self, SEL _cmd, id completion) {
@@ -726,12 +766,12 @@ static void hooked_fetchSignedDeviceInfo(id self, SEL _cmd, id completion) {
             headers = ARMergeAnisetteIntoHeaders(headers, s);
             ar_log(@"fetchSignedDeviceInfoHeaders: overlaid remote anisette");
         }
-        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+        if (completion) ARCallBlockObjErr(completion, headers, err);
     };
     if (orig_fetchSignedDeviceInfo)
         orig_fetchSignedDeviceInfo(self, _cmd, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_svcAttestDevice(id self, SEL _cmd, id device, id request, id completion) {
@@ -739,12 +779,12 @@ static void hooked_svcAttestDevice(id self, SEL _cmd, id device, id request, id 
     ar_log(@"svc attestationDataForDevice:withRequest: host=%@", [request URL].host);
     ARObjErrCompletion wrapped = ^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "svc.attestationDataForDevice", err);
-        if (completion) ((ARObjErrCompletion)completion)(data, err);
+        if (completion) ARCallBlockObjErr(completion, data, err);
     };
     if (orig_svcAttestDevice)
         orig_svcAttestDevice(self, _cmd, device, request, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_svcAttestReqData(id self, SEL _cmd, id reqData, id completion) {
@@ -752,12 +792,12 @@ static void hooked_svcAttestReqData(id self, SEL _cmd, id reqData, id completion
     ar_log(@"svc attestationDataForRequestData:completion:");
     ARObjErrCompletion wrapped = ^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "svc.attestationDataForRequestData", err);
-        if (completion) ((ARObjErrCompletion)completion)(data, err);
+        if (completion) ARCallBlockObjErr(completion, data, err);
     };
     if (orig_svcAttestReqData)
         orig_svcAttestReqData(self, _cmd, reqData, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_svcAbsintheSig(id self, SEL _cmd, id data, id completion) {
@@ -766,12 +806,12 @@ static void hooked_svcAbsintheSig(id self, SEL _cmd, id data, id completion) {
     ARObjErrCompletion wrapped = ^(id sig, NSError *err) {
         ar_log(@"svc absintheSignatureForData done: %@ err=%@",
                ARDescribeObj(sig), ARDescribeObj(err));
-        if (completion) ((ARObjErrCompletion)completion)(sig, err);
+        if (completion) ARCallBlockObjErr(completion, sig, err);
     };
     if (orig_svcAbsintheSig)
         orig_svcAbsintheSig(self, _cmd, data, wrapped);
     else if (completion)
-        ((ARObjErrCompletion)completion)(nil, nil);
+        ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_svcFetchSignedDI(id self, SEL _cmd, id completion) {
@@ -784,10 +824,10 @@ static void hooked_svcFetchSignedDI(id self, SEL _cmd, id completion) {
             headers = ARMergeAnisetteIntoHeaders(headers, s);
             ar_log(@"svc fetchSignedDeviceInfoHeaders: overlaid remote anisette");
         }
-        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+        if (completion) ARCallBlockObjErr(completion, headers, err);
     };
     if (orig_svcFetchSignedDI) orig_svcFetchSignedDI(self, _cmd, wrapped);
-    else if (completion) ((ARObjErrCompletion)completion)(nil, nil);
+    else if (completion) ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_baaUpdateFromAnisette(id self, SEL _cmd, id anisette) {
@@ -856,11 +896,11 @@ static void hooked_shouldExcludeBAA(id self, SEL _cmd, id process, id host, id c
     ar_log(@"_shouldExcludeBAAForProcessName:%@ requestHostName:%@", process, host);
     if (ARDisableStrongDI()) {
         ar_log(@"_shouldExcludeBAA → YES (disableStrongDeviceIdentity)");
-        if (completion) ((ARBoolHostCompletion)completion)(YES, nil);
+        if (completion) ARCallBlockBoolErr(completion, YES, nil);
         return;
     }
     if (orig_shouldExcludeBAA) orig_shouldExcludeBAA(self, _cmd, process, host, completion);
-    else if (completion) ((ARBoolHostCompletion)completion)(NO, nil);
+    else if (completion) ARCallBlockBoolErr(completion, NO, nil);
 }
 
 static void hooked_baaV1Headers(id self, SEL _cmd, id reqData, id attest, id completion) {
@@ -873,10 +913,10 @@ static void hooked_baaV1Headers(id self, SEL _cmd, id reqData, id attest, id com
             headers = ARMergeAnisetteIntoHeaders(headers, s);
             ar_log(@"baaV1Headers: overlaid remote anisette");
         }
-        if (completion) ((ARObjErrCompletion)completion)(headers, err);
+        if (completion) ARCallBlockObjErr(completion, headers, err);
     };
     if (orig_baaV1Headers) orig_baaV1Headers(self, _cmd, reqData, attest, wrapped);
-    else if (completion) ((ARObjErrCompletion)completion)(nil, nil);
+    else if (completion) ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_createBAASignature(id self, SEL _cmd, id fields, id completion) {
@@ -886,10 +926,10 @@ static void hooked_createBAASignature(id self, SEL _cmd, id fields, id completio
     ARObjErrCompletion wrapped = ^(id result, NSError *err) {
         ar_log(@"createBAASignatureForDataFields done: %@ err=%@",
                ARDescribeObj(result), ARDescribeObj(err));
-        if (completion) ((ARObjErrCompletion)completion)(result, err);
+        if (completion) ARCallBlockObjErr(completion, result, err);
     };
     if (orig_createBAASignature) orig_createBAASignature(self, _cmd, fields, wrapped);
-    else if (completion) ((ARObjErrCompletion)completion)(nil, nil);
+    else if (completion) ARCallBlockObjErr(completion, nil, nil);
 }
 
 static void hooked_ak_addAttestationDataHeaders(id self, SEL _cmd) {

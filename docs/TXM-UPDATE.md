@@ -1,8 +1,11 @@
 # TXM pre-check admission: a new VM, or an installed guest (`cfw update-txm`)
 
 Status (2026-12-11): the new-VM route (A) uses stock vphone-cli 2.19.0. The in-place
-route (B) needs `host/vphone-cli-update-txm.patch`, written against 2.19.0 and checked
-to apply cleanly; first build and first run on a clone pending.
+route (B), `host/vphone-cli-update-txm.patch`, built and run on the clone `labphone-txm`:
+the guest boots, and a `dlopen` of the tweak from inside `akd` (`deploy/ab_dlopen_test.py`)
+now returns a handle with the page `r-x`, `akd` alive, where before the initializer
+faulted. Injection without Frida needs a second patch, `host/vphone-cli-systemhook-daemons.patch`
+(see [Injection into akd](#injection-into-akd-systemhooks-app-gate)); first run pending.
 
 ## Why
 
@@ -146,6 +149,137 @@ The TXM is re-patched from the pristine copy with the clone's whole selection, s
 `txm-cfw-executable_remap` is left out (pre-check admission supersedes it): apps that
 remap their own `__TEXT` (anti-tamper) stop working on that guest. `akd`, Settings and
 the daemons do not care.
+
+## Injection into akd: SystemHook's app gate
+
+With the TXM fixed, `deploy_tweak.sh` + `tweak_loaded_probe.py --process akd` still
+reports *nothing injected*: no `libellekit`, no `libinjector`. The reason is in
+vphone-cli's own injection chain (`VPhoneGuestComponents/README.md`): `launchdhook`
+(PID 1) inserts `SystemHook-vphone.dylib` into every spawn, and SystemHook's constructor
+loads the bootstrap's `usr/lib/TweakLoader.dylib` (ElleKit's) only in `.app/` and
+bootstrap processes:
+
+```c
+if (!vpInBootstrap && !vpIsAppPath(path))
+    return;
+```
+
+`akd` (`…/AuthKit.framework/akd`) and `accountsd` are daemons, so ElleKit never runs in
+them, whatever `TweakInject` holds. (`tweak_loaded_probe.py` hides `/usr/lib/`, so
+SystemHook itself does not show either.) `guest/TweakLoader/TweakLoader.m` with its
+`kVPhoneAllowedDaemonPaths` is a modified copy of an older vphone-cli loader that kept
+this list itself; in 2.19.0 the gate lives in SystemHook and that file is not used.
+
+`host/vphone-cli-systemhook-daemons.patch` (one file,
+`VPhoneGuestComponents/SystemHook/SystemHook-vphone.c`) makes the injection
+system-wide, as Dopamine's systemhook does it: when the marker file
+`<jbroot>/.tweak-daemons` exists (`/var/jb/.tweak-daemons`), every process that
+reaches the gate takes the loader, launchd daemons included, and ElleKit's plist
+filters decide which tweak loads where. Without the marker the guest behaves as
+upstream. The exclusions above the gate stay (xpcproxy, PID 1, `vphoned`, `logd`,
+`notifyd`, `usermanagerd`, `DISABLE_TWEAKS`, safe mode), and the app-only hooks below
+it (sign-in suppressor, attitude, camera) still ask `vpIsAppPath` themselves. The
+force-admit TXM must already be in place: under native classification the tweak's
+pages never become executable in these hosts.
+
+The marker is also the way back: a tweak that crashes a daemon crash-loops a launchd
+service, and `rm /var/jb/.tweak-daemons` plus a restart of the daemon (or a reboot)
+puts the gate back without a rebuild.
+
+Build and deploy (the `VPhone` scheme runs `make -C VPhoneGuestComponents` and stages
+the new SystemHook into the bundle; `cfw update-environment` redeploys the hook dylibs
+into an installed guest, VM off):
+
+```bash
+cd <vphone-cli 2.19.0 sources>
+patch -p1 < <this repository>/host/vphone-cli-systemhook-daemons.patch
+xcodebuild -workspace VPhone.xcworkspace -scheme VPhone \
+  -configuration Debug -destination 'platform=macOS,arch=arm64' \
+  -derivedDataPath .build/XcodeBundle build
+bundle=$PWD/.build/XcodeBundle/Build/Products/Debug/VPhone.bundle
+sudo "$bundle/Contents/MacOS/vphone-escalator" allow "$bundle/Contents/MacOS/vphone-vm"
+cli="$bundle/Contents/MacOS/vphone-cli"
+
+"$cli" vm stop labphone-txm
+# cfw update-environment works on an APFS clone of Disk.img made in its work
+# folder. The default, /private/var/tmp, is on the Mac's boot volume; the VM is
+# on /Volumes/vphone-lib, and a clone cannot cross volumes, so the update refuses
+# ("GPU compiler cache versioning needs a private APFS disk clone"). Give it a
+# root-owned private folder on the VM's own (APFS) volume:
+sudo mkdir -p /Volumes/vphone-lib/vphone-cfw-work
+sudo chown root:wheel /Volumes/vphone-lib/vphone-cfw-work
+sudo chmod 700 /Volumes/vphone-lib/vphone-cfw-work
+sudo "$cli" cfw update-environment labphone-txm -l "$VPHONE_LIBRARY_ROOT" \
+     --work-parent /Volumes/vphone-lib/vphone-cfw-work
+```
+
+Then [start the guest and turn the tweaks on](#starting-the-guest-with-tweaks-on).
+What the guest says about it, over SSH:
+
+```bash
+grep -E "akd|accountsd" /var/mobile/Library/Caches/vphone-systemhook.log | tail
+#   pid=… path=/System/Library/PrivateFrameworks/AuthKit.framework/akd label=- root=/var/jb
+#   pid=… tweakloader=/var/jb/usr/lib/TweakLoader.dylib result=loaded
+```
+
+`result=loaded` and the probe listing `TweakLoader`/`libellekit` plus `AnisetteRemote`
+is the goal. `access_errno=` or `skipped=incompatible-signature` on the `tweakloader=`
+line names the next problem (the loader not visible from the daemon, or a loader
+dependency without a usable signature). A daemon that dies right after the tweak
+loads is the tweak's own doing: `deploy/crash_log_collector.sh`.
+
+## Starting the guest with tweaks on
+
+Day to day, once the clone has the force-admit TXM (B.2) and the patched SystemHook
+(above). `<guest-ip>` is the clone's address (`192.168.64.11` in the lab; it can differ
+from `labphone-guards`' `.10`).
+
+```bash
+# Mac
+export VPHONE_LIBRARY_ROOT=/Volumes/vphone-lib/vphone-data/machines
+"$cli" vm launch labphone-txm
+nc -z -w3 <guest-ip> 22 && nc -z -w3 <guest-ip> 27042 && echo "ssh+frida OK"
+```
+
+A guest with a passcode starts no daemon from the package environment until it is
+unlocked: unlock it, then load them through the control socket as in
+[PASSCODE.md](PASSCODE.md#after-every-reboot) (runbook §1.4 has the same lines).
+
+```bash
+# guest, over SSH (sshpass -p alpine ssh root@<guest-ip>)
+touch /var/jb/.tweak-daemons        # the switch: SystemHook reads it at every process start
+killall akd accountsd               # launchd restarts them with the loader
+grep -E "akd|accountsd" /var/mobile/Library/Caches/vphone-systemhook.log | tail -4
+```
+
+The marker survives reboots; `rm /var/jb/.tweak-daemons` and a restart of the daemon
+(or a reboot) puts upstream's app-only gate back. `DISABLE_TWEAKS=1` in a process's
+environment and ElleKit's safe mode still skip injection as before.
+
+```bash
+# Mac: the tweak itself, with the Frida agent (run_agent.sh / run_all.sh) stopped
+./deploy/run_bridge.sh &                                  # mint bridge, :6972
+./deploy/build_tweak.sh && ldid -S guest/AnisetteRemote.tweak/AnisetteRemote.dylib
+./deploy/deploy_tweak.sh <guest-ip>                       # copies, restarts akd
+python3 deploy/tweak_loaded_probe.py --host <guest-ip>:27042 --process akd --match AnisetteRemote
+```
+
+`LOADED`, `akd` alive, and lines in the tweak's own log, read from `akd`'s view of the
+filesystem (the copy a jailbroken shell sees can be another, see below):
+
+```bash
+frida -H <guest-ip>:27042 -n akd -q \
+  -e "console.log(File.readAllText('/var/mobile/Library/Caches/anisette_remote.log'))" | tail
+#   … installing hooks (bridge=http://192.168.64.1:6972 heavy=0)
+```
+
+`bridge=http://127.0.0.1:6972` means the tweak did not see
+`/Library/Preferences/com.vphone.anisette-remote.plist` (RootHide's dual view: a file
+copied over SSH can land in the bootstrap's copy of the folder, not the system's).
+`deploy/frida_install_anisette.py` writes the plist from inside `akd`; set its URL to
+`http://192.168.64.1:6972` first.
+
+Then Settings → Sign in, with `pgrep akd` in the guest staying on the same pid.
 
 ## Then the tweak
 
