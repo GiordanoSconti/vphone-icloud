@@ -1,0 +1,36 @@
+Start VM with vphone-cli patched:
+bundle=~/Downloads/vphone-cli-main/.build/XcodeBundle/Build/Products/Debug/VPhone.bundle
+VPHONE_LIBRARY_ROOT=/Volumes/vphone-lib/vphone-data/machines "$bundle/Contents/MacOS/vphone-cli" vm launch labphone-guard
+
+
+Reload frida manually:
+launchctl unload /var/jb/Library/LaunchDaemons/re.frida.server.plist
+launchctl load -w /var/jb/Library/LaunchDaemons/re.frida.server.plist
+launchctl list | grep -i frida
+
+
+Reload frida and services after unlock:
+SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-jb/vphone.sock
+SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-adi/vphone.sock
+SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-guard/vphone.sock
+SOCK=/Volumes/vphone-lib/vphone-data/machines/labphone-txm/vphone.sock
+
+JB=$(printf '%s\n' '{"t":"rpc","method":"bootstrap.inspect","params":{}}' | nc -U "$SOCK" \
+     | grep -o '"jbroot":"[^"]*"' | cut -d'"' -f4)
+echo "jbroot: $JB"
+
+printf '%s\n' "{\"t\":\"rpc\",\"method\":\"services.load\",\"params\":{\"paths\":[\"$JB/Library/LaunchDaemons\"]}}" | nc -U "$SOCK"
+
+Check frida-server and ssh services on guest and iPhone:
+nc -z -w3 192.168.64.11 22 && echo "ssh OK"
+nc -z -w3 192.168.64.11 27042 && echo "guest frida OK"
+nc -z -w3 192.168.0.96 27042 && echo "phone frida OK"
+
+
+Run bridges and agent:
+cd /Volumes/Untitled/Workspace/Mixed/VPhoneCliAKD
+edit ./deploy/absinthe_bridge.py change guest and iphone IP
+edit ./deploy/ change guest and iphone IP
+./deploy/absinthe_bridge.sh 2>&1 | tee -i deploy/diag/absinthe.log
+./deploy/run_bridge.sh
+./deploy/run_agent.sh 2>&1 | tee -i deploy/diag/signin.log
