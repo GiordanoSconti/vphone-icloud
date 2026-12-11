@@ -1,0 +1,66 @@
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/PatchSets/FirmwareGuestSystemPatchSet.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/PatchSets/FirmwareGuestSystemPatchSet.swift
+@@ -30,6 +30,13 @@ public enum FirmwareGuestSystemPatchSet {
+     public static let ios16Migration = "system-backboard-exp-ios16_migration"
+     public static let ios16Desktop = "system-springboard-exp-ios16_desktop"
+     public static let ios16Keybag = "system-keybag-exp-ios16_ephemeral"
++    /// Local addition (not upstream): SystemHook as a load command of akd and
++    /// accountsd, as `ios16Keybag` does for keybagd. DYLD_INSERT_LIBRARIES,
++    /// the route SystemHook takes into apps, does not reach these daemons.
++    /// With the daemon switch in SystemHook (`<jbroot>/.tweak-daemons`) the
++    /// bootstrap's TweakLoader, and so ElleKit's tweaks, then run in them.
++    public static let tweakDaemonAKD = "system-akd-exp-systemhook"
++    public static let tweakDaemonAccountsd = "system-accountsd-exp-systemhook"
+     public static let ios16Surface = "system-systemhook-exp-ios16_surface"
+     public static let ios16SurfaceMarker = "/usr/lib/vphone-ios16-surface"
+     public static let ios16Framebuffer = "system-systemhook-exp-ios16_framebuffer"
+@@ -290,6 +297,19 @@ public enum FirmwareGuestSystemPatchSet {
+                 target: .guestExecutable(path: "/System/Library/CoreServices/SpringBoard.app/SpringBoard"),
+                 applicability: VPhonePatchApplicability(iOSBase: .release(major: 16, minor: 6), cloudOS: .release(major: 26, minor: 1)),
+             ),
++            // Local addition (not upstream); see tweakDaemonAKD.
++            VPhonePatchDeclaration(
++                identifier: tweakDaemonAKD,
++                title: "SystemHook in akd",
++                summary: "Adds /usr/lib/SystemHook-vphone.dylib as a weak load command of AuthKit's akd (re-signed ad hoc, entitlements kept), so the bootstrap's TweakLoader and its tweaks can run in it when <jbroot>/.tweak-daemons exists. Needs the force-admit TXM (txm-exp-precheck_admission) for injected ad-hoc dylibs to reach RX. Off by default.",
++                target: .guestExecutable(path: "/System/Library/PrivateFrameworks/AuthKit.framework/akd"),
++            ),
++            VPhonePatchDeclaration(
++                identifier: tweakDaemonAccountsd,
++                title: "SystemHook in accountsd",
++                summary: "The same for /usr/libexec/accountsd. Off by default.",
++                target: .guestExecutable(path: "/usr/libexec/accountsd"),
++            ),
+             VPhonePatchDeclaration(
+                 identifier: ios16Keybag,
+                 title: "iOS 16 lab keybag init",
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/PatchSets/FirmwarePatchSetCatalog.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/PatchSets/FirmwarePatchSetCatalog.swift
+@@ -79,6 +79,9 @@ public enum FirmwarePatchSetCatalog {
+             // classification (txm-cfw-executable_remap). Selected per VM when the
+             // guest injects CS_ADHOC code (ellekit/roothide). See TXMDevPatcher.
+             .union([TXMDevPatcher.precheckAdmissionID])
++            // Local addition (not upstream): SystemHook as a load command of akd
++            // and accountsd, for tweaks in those daemons. See FirmwareGuestSystemPatchSet.tweakDaemonAKD.
++            .union([FirmwareGuestSystemPatchSet.tweakDaemonAKD, FirmwareGuestSystemPatchSet.tweakDaemonAccountsd])
+             // Manual only, so standard, which patches launchd's jetsam guard
+             // instead, keeps the tree it has always had. minimal lists both, and
+             // experimental takes every manual patch.
+--- a/VPhoneExecutable/VPhoneCommand/VPhoneCommand/Firmware/VPhoneCustomFirmwareInstaller.swift
++++ b/VPhoneExecutable/VPhoneCommand/VPhoneCommand/Firmware/VPhoneCustomFirmwareInstaller.swift
+@@ -2350,6 +2350,15 @@ struct VPhoneCustomFirmwareInstaller {
+                 try system.removeItem(keybagMarker)
+             }
+         }
++        // Local addition (not upstream): SystemHook into akd and accountsd the
++        // way keybagd gets it, a weak load command, since DYLD_INSERT_LIBRARIES
++        // does not reach these daemons. Entitlements kept: both need theirs.
++        machO(FirmwareGuestSystemPatchSet.tweakDaemonAKD,
++              path: "System/Library/PrivateFrameworks/AuthKit.framework/akd", preserveEntitlements: true,
++              injectedDylibPath: "/usr/lib/SystemHook-vphone.dylib")
++        machO(FirmwareGuestSystemPatchSet.tweakDaemonAccountsd,
++              path: "usr/libexec/accountsd", preserveEntitlements: true,
++              injectedDylibPath: "/usr/lib/SystemHook-vphone.dylib")
+         machO(
+             FirmwareGuestSystemPatchSet.settingsRootRows,
+             path: "Applications/Preferences.app/Preferences",
