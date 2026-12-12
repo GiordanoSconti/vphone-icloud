@@ -17,8 +17,18 @@ found and fixed (`AROverlayBAAAttestation` recursed into its own
 `updateFromAnisetteData:` hook via `performSelector:`, stack-overflowing `akd`; it now
 calls the original IMP directly). The mint then succeeded through the tweak (akd pid 1314):
 `mint OK MD-M=… DeviceId=… ClientInfo=<iPhone10,5> <iPhone OS;16.7.16;…>`, the overlay once,
-akd steady — remote anisette reaching akd with no Frida. Completing an Apple ID sign-in on
-top of this is the remaining item.
+akd steady — remote anisette reaching akd with no Frida. A second crash then surfaced on
+the sign-in path: the completion wrappers for the asynchronous AuthKit methods were stack
+blocks, which dangled once the hook returned (the caller's `objc_retain` is a no-op on a
+stack block), so the XPC reply jumped into a dead stack frame and `akd`/`Preferences` were
+killed for a code-signing Invalid Page. Fixed by heap-promoting each wrapper with
+`[… copy]`. The wrapper then stopped dangling, but its own call to the original completion
+(an NSXPC reply block invoked via `ARBlockInvoke`) jumped to PC=0 and the code-signing
+monitor killed `akd` — the same reason the XPC *service* hooks are off on iOS 27.2. The
+asynchronous attestation/signing completion hooks on the controller are therefore off by
+default now (pref `hookAsyncCompletions`); the synchronous
+`attestationDataForRequestData:error:` hook and the BAA/anisette overlay carry the mint.
+Completing an Apple ID sign-in on this synchronous path is the remaining item.
 
 ## Why
 

@@ -109,7 +109,19 @@ The mint then succeeded through the tweak (2026-12-12, akd pid 1314): with the r
 tunnel up and the recursion fixed, the log shows `mint OK MD-M=… DeviceId=… ClientInfo=
 <iPhone10,5> <iPhone OS;16.7.16;…>` and `overlaid remote anisette into AKBAAAttestationData`
 once, akd steady — the remote anisette from the host bridge and the real iPhone reaches akd
-with no Frida. Completing an Apple ID sign-in on top of this is the remaining item.
+with no Frida. A second crash then surfaced on the sign-in path and is fixed: the
+completion wrappers for the asynchronous AuthKit methods (`attestationDataForRequestData:
+completion:` and siblings) were stack blocks, which the caller retains with `objc_retain`
+— a no-op on a stack block — so they dangled once the hook returned and the XPC reply
+jumped into a dead stack frame (`akd` and `Preferences` killed with a code-signing Invalid
+Page). Each wrapper is now heap-promoted with `[… copy]`. That stopped the dangling, but
+then the wrapper's own call to the original completion (an NSXPC reply block, invoked via
+`ARBlockInvoke`) jumped to PC=0 and the code-signing monitor killed `akd` again — the same
+reason the XPC *service* hooks are off on iOS 27.2. So the asynchronous attestation/signing
+completion hooks on the controller are now off by default too (pref `hookAsyncCompletions`);
+the synchronous `attestationDataForRequestData:error:` hook and the BAA/anisette overlay
+carry the mint without them. Completing an Apple ID sign-in on this synchronous path is the
+remaining item.
 
 ```bash
 # 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist

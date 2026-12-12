@@ -137,6 +137,26 @@ static BOOL ARDisableStrongDI(void) {
     return disable;
 }
 
+// Hook the asynchronous AuthKit completion methods on the controller / signing
+// controller (attestationDataForRequest(Data):completion:, fetchPeer…,
+// fetchSignedDeviceInfoHeadersWithCompletion:, signingHeadersForRequest:…,
+// absintheSignatureForData:…). Off by default: on iOS 27.2 the completion these
+// deliver is an NSXPC reply block whose invoke cannot be called the way
+// ARBlockInvoke does it, and akd/Preferences die with a code-signing Invalid
+// Page (jump to PC=0 in __hooked_attestReqDataCompletion_block_invoke, on the
+// com.apple.NSXPCConnection anisette reply queue). The synchronous
+// attestationDataForRequestData:error: hook and the BAA/anisette overlay carry
+// the mint without them. Pref key hookAsyncCompletions; set YES to experiment.
+static BOOL ARHookAsyncCompletions(void) {
+    static BOOL loaded = NO;
+    static BOOL on = NO;
+    if (!loaded) {
+        on = [ARConfigDict()[@"hookAsyncCompletions"] boolValue];
+        loaded = YES;
+    }
+    return on;
+}
+
 static BOOL ARIsHeavyProcess(void) {
     const char *name = getprogname() ?: "";
     if (strstr(name, "akd")) return YES;
@@ -674,7 +694,7 @@ static void hooked_signingHeadersForRequest(id self, SEL _cmd, id request, id co
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"signingHeadersForRequest: host=%@ snapshot=%d",
            [request URL].host, s != nil);
-    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id headers, NSError *err) {
         ar_log(@"signingHeadersForRequest done: %@ err=%@",
                ARDescribeObj(headers), ARDescribeObj(err));
         if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
@@ -682,7 +702,7 @@ static void hooked_signingHeadersForRequest(id self, SEL _cmd, id request, id co
             ar_log(@"signingHeadersForRequest: overlaid remote anisette");
         }
         if (completion) ARCallBlockObjErr(completion, headers, err);
-    };
+    } copy];
     if (orig_signingHeadersForRequest)
         orig_signingHeadersForRequest(self, _cmd, request, wrapped);
     else if (completion)
@@ -692,11 +712,11 @@ static void hooked_signingHeadersForRequest(id self, SEL _cmd, id request, id co
 static void hooked_absintheSignatureForData(id self, SEL _cmd, id data, id completion) {
     ar_log(@"absintheSignatureForData: bytes=%lu",
            (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0));
-    ARObjErrCompletion wrapped = ^(id sig, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id sig, NSError *err) {
         ar_log(@"absintheSignatureForData done: %@ err=%@",
                ARDescribeObj(sig), ARDescribeObj(err));
         if (completion) ARCallBlockObjErr(completion, sig, err);
-    };
+    } copy];
     if (orig_absintheSignatureForData)
         orig_absintheSignatureForData(self, _cmd, data, wrapped);
     else if (completion)
@@ -707,10 +727,10 @@ static void hooked_signCtrlAttestation(id self, SEL _cmd, id request, id complet
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"AKAppleIDSigningController attestationDataForRequest: host=%@",
            [request URL].host);
-    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "signCtrl.attestationDataForRequest", err);
         if (completion) ARCallBlockObjErr(completion, data, err);
-    };
+    } copy];
     if (orig_signCtrlAttestation)
         orig_signCtrlAttestation(self, _cmd, request, wrapped);
     else if (completion)
@@ -720,10 +740,10 @@ static void hooked_signCtrlAttestation(id self, SEL _cmd, id request, id complet
 static void hooked_attestReqCompletion(id self, SEL _cmd, id request, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"attestationDataForRequest:completion: host=%@", [request URL].host);
-    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "attestationDataForRequest:completion", err);
         if (completion) ARCallBlockObjErr(completion, data, err);
-    };
+    } copy];
     if (orig_attestReqCompletion)
         orig_attestReqCompletion(self, _cmd, request, wrapped);
     else if (completion)
@@ -733,10 +753,10 @@ static void hooked_attestReqCompletion(id self, SEL _cmd, id request, id complet
 static void hooked_attestReqDataCompletion(id self, SEL _cmd, id reqData, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"attestationDataForRequestData:completion: %@", ARDescribeObj(reqData));
-    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "attestationDataForRequestData:completion", err);
         if (completion) ARCallBlockObjErr(completion, data, err);
-    };
+    } copy];
     if (orig_attestReqDataCompletion)
         orig_attestReqDataCompletion(self, _cmd, reqData, wrapped);
     else if (completion)
@@ -756,10 +776,10 @@ static id hooked_attestReqDataError(id self, SEL _cmd, id reqData, NSError **err
 static void hooked_attestPeerCompletion(id self, SEL _cmd, id request, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"fetchPeerAttestationDataForRequest: host=%@", [request URL].host);
-    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "fetchPeerAttestationDataForRequest", err);
         if (completion) ARCallBlockObjErr(completion, data, err);
-    };
+    } copy];
     if (orig_attestPeerCompletion)
         orig_attestPeerCompletion(self, _cmd, request, wrapped);
     else if (completion)
@@ -769,7 +789,7 @@ static void hooked_attestPeerCompletion(id self, SEL _cmd, id request, id comple
 static void hooked_fetchSignedDeviceInfo(id self, SEL _cmd, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"fetchSignedDeviceInfoHeadersWithCompletion:");
-    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id headers, NSError *err) {
         ar_log(@"fetchSignedDeviceInfoHeaders done: %@ err=%@",
                ARDescribeObj(headers), ARDescribeObj(err));
         if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
@@ -777,7 +797,7 @@ static void hooked_fetchSignedDeviceInfo(id self, SEL _cmd, id completion) {
             ar_log(@"fetchSignedDeviceInfoHeaders: overlaid remote anisette");
         }
         if (completion) ARCallBlockObjErr(completion, headers, err);
-    };
+    } copy];
     if (orig_fetchSignedDeviceInfo)
         orig_fetchSignedDeviceInfo(self, _cmd, wrapped);
     else if (completion)
@@ -787,10 +807,10 @@ static void hooked_fetchSignedDeviceInfo(id self, SEL _cmd, id completion) {
 static void hooked_svcAttestDevice(id self, SEL _cmd, id device, id request, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"svc attestationDataForDevice:withRequest: host=%@", [request URL].host);
-    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "svc.attestationDataForDevice", err);
         if (completion) ARCallBlockObjErr(completion, data, err);
-    };
+    } copy];
     if (orig_svcAttestDevice)
         orig_svcAttestDevice(self, _cmd, device, request, wrapped);
     else if (completion)
@@ -800,10 +820,10 @@ static void hooked_svcAttestDevice(id self, SEL _cmd, id device, id request, id 
 static void hooked_svcAttestReqData(id self, SEL _cmd, id reqData, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"svc attestationDataForRequestData:completion:");
-    ARObjErrCompletion wrapped = ^(id data, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id data, NSError *err) {
         data = ARWrapAttestationResult(data, s, "svc.attestationDataForRequestData", err);
         if (completion) ARCallBlockObjErr(completion, data, err);
-    };
+    } copy];
     if (orig_svcAttestReqData)
         orig_svcAttestReqData(self, _cmd, reqData, wrapped);
     else if (completion)
@@ -813,11 +833,11 @@ static void hooked_svcAttestReqData(id self, SEL _cmd, id reqData, id completion
 static void hooked_svcAbsintheSig(id self, SEL _cmd, id data, id completion) {
     ar_log(@"svc absintheSignatureForData: bytes=%lu",
            (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0));
-    ARObjErrCompletion wrapped = ^(id sig, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id sig, NSError *err) {
         ar_log(@"svc absintheSignatureForData done: %@ err=%@",
                ARDescribeObj(sig), ARDescribeObj(err));
         if (completion) ARCallBlockObjErr(completion, sig, err);
-    };
+    } copy];
     if (orig_svcAbsintheSig)
         orig_svcAbsintheSig(self, _cmd, data, wrapped);
     else if (completion)
@@ -827,7 +847,7 @@ static void hooked_svcAbsintheSig(id self, SEL _cmd, id data, id completion) {
 static void hooked_svcFetchSignedDI(id self, SEL _cmd, id completion) {
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"svc fetchSignedDeviceInfoHeadersWithCompletion:");
-    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id headers, NSError *err) {
         ar_log(@"svc fetchSignedDeviceInfoHeaders done: %@ err=%@",
                ARDescribeObj(headers), ARDescribeObj(err));
         if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
@@ -835,7 +855,7 @@ static void hooked_svcFetchSignedDI(id self, SEL _cmd, id completion) {
             ar_log(@"svc fetchSignedDeviceInfoHeaders: overlaid remote anisette");
         }
         if (completion) ARCallBlockObjErr(completion, headers, err);
-    };
+    } copy];
     if (orig_svcFetchSignedDI) orig_svcFetchSignedDI(self, _cmd, wrapped);
     else if (completion) ARCallBlockObjErr(completion, nil, nil);
 }
@@ -917,14 +937,14 @@ static void hooked_baaV1Headers(id self, SEL _cmd, id reqData, id attest, id com
     ARSnapshot *s = ARCurrentSnapshot(NO);
     ar_log(@"baaV1HeadersForRequestData:attestationData:completion:");
     if (attest) AROverlayBAAAttestation(attest, s, "baaV1Headers.pre");
-    ARObjErrCompletion wrapped = ^(id headers, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id headers, NSError *err) {
         ar_log(@"baaV1Headers done: %@ err=%@", ARDescribeObj(headers), ARDescribeObj(err));
         if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
             headers = ARMergeAnisetteIntoHeaders(headers, s);
             ar_log(@"baaV1Headers: overlaid remote anisette");
         }
         if (completion) ARCallBlockObjErr(completion, headers, err);
-    };
+    } copy];
     if (orig_baaV1Headers) orig_baaV1Headers(self, _cmd, reqData, attest, wrapped);
     else if (completion) ARCallBlockObjErr(completion, nil, nil);
 }
@@ -933,11 +953,11 @@ static void hooked_createBAASignature(id self, SEL _cmd, id fields, id completio
     ar_log(@"createBAASignatureForDataFields: count=%lu disableStrongDI=%d",
            (unsigned long)([fields respondsToSelector:@selector(count)] ? [fields count] : 0),
            (int)ARDisableStrongDI());
-    ARObjErrCompletion wrapped = ^(id result, NSError *err) {
+    ARObjErrCompletion wrapped = [^(id result, NSError *err) {
         ar_log(@"createBAASignatureForDataFields done: %@ err=%@",
                ARDescribeObj(result), ARDescribeObj(err));
         if (completion) ARCallBlockObjErr(completion, result, err);
-    };
+    } copy];
     if (orig_createBAASignature) orig_createBAASignature(self, _cmd, fields, wrapped);
     else if (completion) ARCallBlockObjErr(completion, nil, nil);
 }
@@ -1023,8 +1043,13 @@ static void ARInstallHooks(void) {
     // --- AuthKit BAA / Absinthe (not IDS NAC) ---
     ar_log(@"BAA hooks: disableStrongDI=%d", (int)ARDisableStrongDI());
 
+    BOOL asyncOK = ARHookAsyncCompletions();
+    if (!asyncOK)
+        ar_log(@"async completion hooks off (hookAsyncCompletions not set) — "
+               @"NSXPC reply block cannot be re-invoked on iOS 27.2");
+
     Class signCtrl = NSClassFromString(@"AKAppleIDSigningController");
-    if (signCtrl) {
+    if (signCtrl && asyncOK) {
         ARReplaceInstanceMethod(signCtrl, NSSelectorFromString(@"signingHeadersForRequest:completion:"),
                                 (IMP)hooked_signingHeadersForRequest,
                                 (IMP *)&orig_signingHeadersForRequest);
@@ -1034,26 +1059,30 @@ static void ARInstallHooks(void) {
         ARReplaceInstanceMethod(signCtrl, NSSelectorFromString(@"attestationDataForRequest:completion:"),
                                 (IMP)hooked_signCtrlAttestation,
                                 (IMP *)&orig_signCtrlAttestation);
-    } else {
+    } else if (!signCtrl) {
         ar_log(@"AKAppleIDSigningController not loaded yet");
     }
 
     if (ctrl) {
-        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequest:completion:"),
-                                (IMP)hooked_attestReqCompletion,
-                                (IMP *)&orig_attestReqCompletion);
-        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequestData:completion:"),
-                                (IMP)hooked_attestReqDataCompletion,
-                                (IMP *)&orig_attestReqDataCompletion);
+        // Synchronous variant: safe, returns a value (no escaping completion),
+        // and overlays the attestation through ARWrapAttestationResult. Always on.
         ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequestData:error:"),
                                 (IMP)hooked_attestReqDataError,
                                 (IMP *)&orig_attestReqDataError);
-        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchPeerAttestationDataForRequest:completion:"),
-                                (IMP)hooked_attestPeerCompletion,
-                                (IMP *)&orig_attestPeerCompletion);
-        ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchSignedDeviceInfoHeadersWithCompletion:"),
-                                (IMP)hooked_fetchSignedDeviceInfo,
-                                (IMP *)&orig_fetchSignedDeviceInfo);
+        if (asyncOK) {
+            ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequest:completion:"),
+                                    (IMP)hooked_attestReqCompletion,
+                                    (IMP *)&orig_attestReqCompletion);
+            ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"attestationDataForRequestData:completion:"),
+                                    (IMP)hooked_attestReqDataCompletion,
+                                    (IMP *)&orig_attestReqDataCompletion);
+            ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchPeerAttestationDataForRequest:completion:"),
+                                    (IMP)hooked_attestPeerCompletion,
+                                    (IMP *)&orig_attestPeerCompletion);
+            ARReplaceInstanceMethod(ctrl, NSSelectorFromString(@"fetchSignedDeviceInfoHeadersWithCompletion:"),
+                                    (IMP)hooked_fetchSignedDeviceInfo,
+                                    (IMP *)&orig_fetchSignedDeviceInfo);
+        }
     }
 
     // The XPC service's methods. Off unless the plist says hookXPCService=YES:
