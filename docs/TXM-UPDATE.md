@@ -15,7 +15,10 @@ ElleKit's `libinjector` back is a symlink, no rebuild — done, and the next `ak
 loaded the tweak through ElleKit with no Frida. One crash in the tweak itself was then
 found and fixed (`AROverlayBAAAttestation` recursed into its own
 `updateFromAnisetteData:` hook via `performSelector:`, stack-overflowing `akd`; it now
-calls the original IMP directly). The first sign-in through the tweak is the open item.
+calls the original IMP directly). The mint then succeeded through the tweak (akd pid 1314):
+`mint OK MD-M=… DeviceId=… ClientInfo=<iPhone10,5> <iPhone OS;16.7.16;…>`, the overlay once,
+akd steady — remote anisette reaching akd with no Frida. Completing an Apple ID sign-in on
+top of this is the remaining item.
 
 ## Why
 

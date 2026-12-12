@@ -105,8 +105,11 @@ below puts ElleKit's back (a symlink). Done on the lab clone the same evening: t
 fixed: `AROverlayBAAAttestation` re-invoked the hooked `updateFromAnisetteData:` through
 `performSelector:`, re-entering its own hook without bound — `akd` took a `SIGILL` on the
 stack guard (recursion depth 2740); the overlay now calls Apple's original IMP directly.
-The first sign-in through the tweak is the open item (the bridge path: tunnel, or the plist
-pointed at `192.168.64.1`).
+The mint then succeeded through the tweak (2026-12-12, akd pid 1314): with the reverse
+tunnel up and the recursion fixed, the log shows `mint OK MD-M=… DeviceId=… ClientInfo=
+<iPhone10,5> <iPhone OS;16.7.16;…>` and `overlaid remote anisette into AKBAAAttestationData`
+once, akd steady — the remote anisette from the host bridge and the real iPhone reaches akd
+with no Frida. Completing an Apple ID sign-in on top of this is the remaining item.
 
 ```bash
 # 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist
