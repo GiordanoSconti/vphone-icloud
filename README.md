@@ -141,6 +141,35 @@ The two `launchctl setenv` do not survive a reboot (a bootstrap LaunchDaemon for
 next); the marker does. A guest with a passcode loads its package environment only after
 the unlock: [docs/PASSCODE.md](docs/PASSCODE.md).
 
+### Checking without Frida
+
+The probes above (`akd_view_probe.py`, `tweak_loaded_probe.py`, `svc_completion_probe.py`,
+`ab_dlopen_test.py`) attach to `akd` with Frida because that is the one way to see the
+filesystem and the loaded images *as `akd` sees them*. They are diagnostics: the chain runs
+without Frida, and it can be checked from inside the guest too (SSH, root):
+
+```bash
+# the SystemHook on disk is the patched build (gate with the marker)
+grep -c tweak-daemons /usr/lib/SystemHook-vphone.dylib            # >0 = yes
+
+# akd's pid, and the images it carries (SystemHook, TweakLoader, libellekit, the tweak)
+pid=$(launchctl print system/com.apple.akd | awk '/pid =/ {print $3}')
+launchctl procinfo $pid | grep -E "SystemHook|TweakLoader|ellekit|TweakInject"
+
+# what SystemHook logged for akd: its own line, then tweakloader=… result=loaded
+grep -E "akd" /var/mobile/Library/Caches/vphone-systemhook.log | tail -5
+
+# what the tweak logged: "installing hooks (bridge=http://192.168.64.1:6972 …)"
+tail -3 /var/mobile/Library/Caches/anisette_remote.log
+```
+
+One caveat, RootHide's dual view: the two logs in `/var/mobile/Library/Caches/` are
+written by system daemons, and the copy a jailbroken shell sees can be another one (an
+`scp` of `anisette_remote.log` came back empty once). `launchctl procinfo` has no such
+problem, so it is the check to trust; when a log looks empty or stale from the shell,
+Frida (`akd_view_probe.py`) reads `akd`'s copy. That is the reason to keep `frida-server`
+in the guest even though nothing needs it to run.
+
 ## Layout
 
 | Path | Role |
