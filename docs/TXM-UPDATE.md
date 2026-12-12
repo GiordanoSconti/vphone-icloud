@@ -6,10 +6,16 @@ the guest boots, and a `dlopen` of the tweak from inside `akd` (`deploy/ab_dlope
 returns a handle with the page `r-x`, `akd` alive, where before the initializer faulted.
 Injection without Frida, with the two further patches
 (see [Injection into akd](#injection-into-akd-systemhooks-app-gate-and-systemhook-itself)),
-is verified: SystemHook and ElleKit's TweakLoader load in `akd` (load command) and in the
-daemons started after the unlock (`backupd`, `aonsensed`, `watchdogd`). ElleKit loading
-the tweak itself is the open item (`akd_view_probe.py --dlopen-tweak` asks `akd` for the
-`dlerror`).
+is verified: SystemHook and the TweakLoader load in `akd` (load command) and in the
+daemons started after the unlock (`backupd`, `aonsensed`, `watchdogd`). Why the loader then
+loaded nothing is found as well: the `TweakLoader.dylib` on disk was not ElleKit's but this
+repository's own `guest/TweakLoader` build, which scans a folder that does not exist
+([reason 3](#injection-into-akd-systemhooks-app-gate-and-systemhook-itself)); putting
+ElleKit's `libinjector` back is a symlink, no rebuild — done, and the next `akd` (pid 978)
+loaded the tweak through ElleKit with no Frida. One crash in the tweak itself was then
+found and fixed (`AROverlayBAAAttestation` recursed into its own
+`updateFromAnisetteData:` hook via `performSelector:`, stack-overflowing `akd`; it now
+calls the original IMP directly). The first sign-in through the tweak is the open item.
 
 ## Why
 
@@ -157,10 +163,10 @@ the daemons do not care.
 ## Injection into akd: SystemHook's app gate, and SystemHook itself
 
 With the TXM fixed, `deploy_tweak.sh` + `tweak_loaded_probe.py --process akd` still
-reports *nothing injected*: no `libellekit`, no `libinjector`. Two reasons, both in
-vphone-cli's own injection chain (`VPhoneGuestComponents/README.md`), found with
-`deploy/akd_view_probe.py` (read-only; asks `akd` what it sees, since a jailbroken
-shell and a system daemon see different copies of some paths):
+reports *nothing injected*: no `libellekit`, no `libinjector`. Three reasons — two in
+vphone-cli's own injection chain (`VPhoneGuestComponents/README.md`), one of this
+repository's making — found with `deploy/akd_view_probe.py` (read-only; asks `akd` what it
+sees, since a jailbroken shell and a system daemon see different copies of some paths):
 
 1. **SystemHook is not in `akd` at all.** `launchdhook` and SystemHook's spawn hooks
    insert `/usr/lib/SystemHook-vphone.dylib` through `DYLD_INSERT_LIBRARIES`; apps
@@ -178,11 +184,35 @@ shell and a system daemon see different copies of some paths):
        return;
    ```
 
-   (`guest/TweakLoader/TweakLoader.m` with its `kVPhoneAllowedDaemonPaths` is a
-   modified copy of an older vphone-cli loader that kept this list itself; in 2.19.0
-   the gate lives in SystemHook and that file is not used.)
+3. **The `TweakLoader.dylib` the gate then loads is not ElleKit's.** Found once the
+   first two were fixed: `akd` and Settings both carried `TweakLoader.dylib` and still no
+   tweak, no `libinjector`, no log line anywhere. The file at
+   `<jbroot>/usr/lib/TweakLoader.dylib` is this repository's own
+   `guest/TweakLoader/TweakLoader.dylib` (same 199312 bytes, same strings, install name
+   `/tmp/TweakLoader-safe.dylib`, written on Nov 28 at 16:01 — ElleKit's `.jbroot` link
+   in `TweakInject/` is from 07:39 the same day, so ours went in over it). That loader
+   (`guest/TweakLoader/TweakLoader.m`) scans one fixed folder:
 
-Two local patches, one per reason:
+   ```objc
+   static NSString *const kTweakDir = @"/var/jb/Library/MobileSubstrate/DynamicLibraries";
+   …
+   files = [fm contentsOfDirectoryAtPath:kTweakDir error:nil];
+   if (!files.count) return;      // no log, no look at TweakInject
+   ```
+
+   No process has that folder: a daemon has no `/var/jb` at all, and in the jailbroken
+   shell `/var/jb` is the empty folder `jbroot/var/jb`. So it returns at once, in every
+   process, and never opens `TweakInject`. ElleKit (1.2-3, RootHide fork) installs the
+   loader as a symlink, `usr/lib/TweakLoader.dylib -> usr/lib/ellekit/libinjector.dylib`
+   (and a twin `usr/lib/TweakInject.dylib`); `libinjector` scans
+   `jbroot("/usr/lib/TweakInject/")` and matches `Filter.Executables` against the last
+   component of `_NSGetExecutablePath` — `akd` matches. (It knows `Bundles`, `Classes`,
+   `Executables` and `CoreFoundationVersion`; the `Frameworks` key in our plist is not an
+   ElleKit key and is ignored, which is fine because `Executables` is there. Inside an
+   `.app/` process it aborts if `<jbroot>/Library/MobileSubstrate/DynamicLibraries` is
+   not a symlink — check that before putting it back under SpringBoard.)
+
+Two local patches for the first two reasons:
 
 - `host/vphone-cli-tweak-daemons-inject.patch` (Swift, three files) declares two
   opt-in guest patches, `system-akd-exp-systemhook` and
@@ -201,6 +231,39 @@ Two local patches, one per reason:
   marker is also the way back: a tweak that crashes a daemon crash-loops a launchd
   service, and `rm` of the marker plus a restart of the daemon puts the gate back
   without a rebuild.
+
+For the third reason there is no patch, only a symlink, once per guest. In the jailbroken
+shell `/usr/lib` *is* the jbroot's `usr/lib`, so no `/rootfs` here:
+
+```bash
+# guest, root. 1) look before touching: ElleKit's twin link, libinjector intact,
+#    DynamicLibraries a symlink (ElleKit aborts apps otherwise), ours in place
+cd /usr/lib
+ls -la TweakLoader.dylib TweakInject.dylib ellekit/ /Library/MobileSubstrate/DynamicLibraries
+grep -a -c TweakInject ellekit/libinjector.dylib       # >0: libinjector intact
+grep -a -c DynamicLibraries TweakLoader.dylib          # >0: the repository loader
+# 2) ElleKit's loader back (a relative link resolves in both views), daemons respawned
+mv TweakLoader.dylib TweakLoader.dylib.vphone-custom
+ln -s ellekit/libinjector.dylib TweakLoader.dylib
+launchctl kickstart -k system/com.apple.akd
+launchctl kickstart -k system/com.apple.accountsd
+```
+
+If `ellekit/libinjector.dylib` is missing or the first `grep` prints 0 (an `scp` through
+the old symlink would have written our loader into it), reinstall the package
+(`apt-get install --reinstall ellekit`, or Reinstall in Sileo) and run the kickstarts
+again. `deploy/akd_view_probe.py` now prints which loader the file is (`TweakLoader on
+disk: …`); `guest/TweakLoader` stays in the repository as history and must not be
+installed over `/usr/lib/TweakLoader.dylib` again.
+
+Measured (2026-12-12, 19:53): the check printed the expected picture (`DynamicLibraries`
+a symlink, `libinjector.dylib` 137008 bytes with `TweakInject` in it, ours at 199312 with
+`DynamicLibraries` in it), and within the same second of the kickstart the new `akd` (pid
+978) wrote the tweak's first lines to `anisette_remote.log`: `BAA hooks: disableStrongDI=1`,
+`AKAnisetteProvisioningService hooks off (hookXPCService not set)`, then `mint HTTP fail …
+Could not connect to the server … http://127.0.0.1:6972` — the tweak is in, through
+ElleKit, with no Frida; what was missing at that moment was the bridge path (next
+section).
 
 **Measured on 2026-12-12 (`akd_view_probe.py`):** `akd` has no `__RESTRICT` segment and
 its dyld policy is `0x17f` (every `DYLD_` variable allowed), so dyld is not the one
@@ -288,12 +351,16 @@ The check that covers both patches at once, from the Mac:
 
 ```bash
 python3 deploy/akd_view_probe.py --host <guest-ip>:27042
-#   hook modules loaded in akd: [/usr/lib/SystemHook-vphone.dylib, …TweakLoader.dylib, …libellekit.dylib, …AnisetteRemote.dylib]
+#   hook modules loaded in akd: [/usr/lib/SystemHook-vphone.dylib, <jbroot>/usr/lib/ellekit/libinjector.dylib, <jbroot>/usr/lib/TweakInject/AnisetteRemote.dylib]
+#   TweakLoader on disk: ElleKit libinjector (scans <jbroot>/usr/lib/TweakInject)  (symlink -> ellekit/libinjector.dylib)
 #   SystemHook on disk is the patched build (has '.tweak-daemons'): True
 #   present  <jbroot>/.tweak-daemons
 ```
 
-and SystemHook's own log, which the probe prints as well:
+(dyld lists the loader under its resolved name, `ellekit/libinjector.dylib`, not as
+`TweakLoader.dylib`; and `libellekit.dylib` is absent because this tweak swizzles with the
+Objective-C runtime — `method_setImplementation` — and links no hooking library, so only
+the loader comes from ElleKit) and SystemHook's own log, which the probe prints as well:
 `pid=… path=/System/Library/PrivateFrameworks/AuthKit.framework/akd …` followed by
 `pid=… tweakloader=<jbroot>/usr/lib/TweakLoader.dylib result=loaded`. `access_errno=`
 or `skipped=incompatible-signature` on the `tweakloader=` line names the next problem.
@@ -377,13 +444,32 @@ methods in `akd`:
 ./deploy/run_bridge.sh &                 # the tweak reads http://192.168.64.1:6972
 ./deploy/build_tweak.sh
 ldid -S guest/AnisetteRemote.tweak/AnisetteRemote.dylib   # the Makefile does not sign
-./deploy/deploy_tweak.sh <guest-ip>      # copies to /usr/lib/TweakInject, restarts akd
+./deploy/deploy_tweak.sh <guest-ip>      # copies to /usr/lib/TweakInject, restarts akd (ElleKit's loader must be in place: reason 3)
 python3 deploy/tweak_loaded_probe.py --host <guest-ip>:27042 --process akd --match AnisetteRemote
 ```
 
-Good: `--match 'AnisetteRemote': LOADED`, `akd` stays up, `/tmp/anisette_remote.log` in
-the guest fills. If no injector (`libellekit`, `libinjector`, `roothideinit`) shows up
-in `akd`, the problem is ElleKit's injection, no longer the TXM.
+Good: `--match 'AnisetteRemote': LOADED`, `akd` stays up, and the tweak's log fills
+(`/var/mobile/Library/Caches/anisette_remote.log` as `akd` writes it, which is
+`/rootfs/var/mobile/Library/Caches/anisette_remote.log` from the jailbroken shell). If
+`TweakLoader.dylib` is in `akd` but neither `libinjector` nor the tweak, the file is the
+wrong loader (reason 3 above); if not even `TweakLoader.dylib`, it is SystemHook's gate or
+the respawn path (reasons 1 and 2), no longer the TXM.
+
+The bridge address the tweak uses comes from the plist `akd` can read,
+`/var/mobile/Library/Caches/com.vphone.anisette-remote.plist` (XML; `/rootfs/…` from the
+shell), not from the copy `deploy_tweak.sh` puts under the jbroot's `/Library/Preferences`.
+It says `http://127.0.0.1:6972`, and that is the address to keep: it is the guest end of
+the reverse tunnel `deploy/run_bridge_tunnel.sh <guest-ip>` opens (`ssh -R 6972:127.0.0.1:6972`,
+starting the host bridge first if it is not up; it ends with a `killall akd`, and the
+respawn carries the tweak). The direct route to the host, `http://192.168.64.1:6972`, was
+tried the same evening and fails after the handshake: `akd` pid 1023 got
+`NSURLErrorNetworkConnectionLost (-1005)` with the peer already resolved to
+`192.168.64.1:6972` — the broken guest→vmnet-gateway TCP the tunnel script was written for
+(its header: `accept` returns `ENOTCONN`/`EINVAL` on the host). With the tunnel up, the
+tweak's log shows `mint OK MD-M=… DeviceId=… ClientInfo=…` instead of `mint HTTP fail`.
+If the plist was pointed at `192.168.64.1` meanwhile:
+`sed -i 's#192.168.64.1:6972#127.0.0.1:6972#' /rootfs/var/mobile/Library/Caches/com.vphone.anisette-remote.plist`
+before running the tunnel script.
 
 ## Going back
 

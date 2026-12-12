@@ -6,8 +6,12 @@ RootHide's dual view means a jailbroken shell and a system daemon can see differ
 copies of the same path, so this asks akd. It attaches with Frida and reports, from
 akd's filesystem view:
 
-  - whether /var/jb/.tweak-daemons (the SystemHook switch), ElleKit's TweakLoader,
-    the tweak in TweakInject and the tweak's plist exist;
+  - whether <jbroot>/.tweak-daemons (the SystemHook switch), the TweakLoader, the
+    tweak in TweakInject and the tweak's plist exist;
+  - which loader <jbroot>/usr/lib/TweakLoader.dylib is: ElleKit's libinjector (a
+    symlink; scans <jbroot>/usr/lib/TweakInject) or this repository's own
+    guest/TweakLoader build (a regular file; scans a folder no process has, so it
+    loads nothing);
   - whether SystemHook-vphone.dylib is loaded in akd and whether the copy on disk is
     the patched build (it contains the string ".tweak-daemons");
   - the last lines of SystemHook's logs and of the tweak's log.
@@ -116,6 +120,25 @@ function dyldPolicy() {
   const rc = fn(0, out);
   return rc === 0 ? '0x' + out.readU64().toString(16) : 'rc=' + rc;
 }
+// Which loader sits at <jbroot>/usr/lib/TweakLoader.dylib. ElleKit (RootHide fork)
+// installs it as a symlink to usr/lib/ellekit/libinjector.dylib, which scans
+// jbroot("/usr/lib/TweakInject/"). This repository's own guest/TweakLoader build is a
+// regular file that scans /var/jb/Library/MobileSubstrate/DynamicLibraries -- a folder
+// no process has -- and so returns at once, in every process, without a log line.
+function loaderIdentity(path) {
+  const readlink = new NativeFunction(sym('readlink'), 'ssize_t', ['pointer', 'pointer', 'size_t']);
+  const buf = Memory.alloc(1024);
+  const n = Number(readlink(Memory.allocUtf8String(path), buf, 1023));
+  const link = n > 0 ? buf.readUtf8String(n) : null;
+  const substrateDir = contains(path, '/var/jb/Library/MobileSubstrate/DynamicLibraries');
+  const tweakInjectDir = contains(path, '/usr/lib/TweakInject/');
+  let kind;
+  if (substrateDir === true) kind = "this repository's guest/TweakLoader build (scans /var/jb/Library/MobileSubstrate/DynamicLibraries: loads nothing)";
+  else if (tweakInjectDir === true) kind = 'ElleKit libinjector (scans <jbroot>/usr/lib/TweakInject)';
+  else if (typeof substrateDir === 'string') kind = substrateDir;
+  else kind = 'unknown build (neither folder name in it)';
+  return { symlinkTo: link, kind: kind };
+}
 // The tweak folder as this process can read it, and the tweak's filter plist.
 function tweakInject(root) {
   const dir = root + '/usr/lib/TweakInject';
@@ -177,6 +200,7 @@ rpc.exports = {
       insertAtExec: safely('procargs', () => execTimeEnv('DYLD_INSERT_LIBRARIES=')),
       dyldPolicy: safely('dyld policy', dyldPolicy),
       tweakInject: safely('tweakinject', () => tweakInject(root)),
+      loader: safely('loader', () => loaderIdentity(paths.tweakLoader)),
       flags: {
         systemHook: safely('flags', () => fileFlags('/usr/lib/SystemHook-vphone.dylib')),
         launchdHook: safely('flags', () => fileFlags('/usr/lib/launchdhook-vphone.dylib')),
@@ -232,6 +256,12 @@ def main():
         print(f"[probe] segments: {ms}")
     print(f"[probe] hook modules loaded in {a.process}: {r['loadedHookModules'] or 'none'}")
     print(f"[probe] SystemHook on disk is the patched build (has '.tweak-daemons'): {r['systemHookIsPatchedBuild']}")
+    ld = r.get("loader")
+    if isinstance(ld, dict):
+        link = f"symlink -> {ld['symlinkTo']}" if ld["symlinkTo"] else "regular file, not ElleKit's symlink"
+        print(f"[probe] TweakLoader on disk: {ld['kind']}  ({link})")
+    else:
+        print(f"[probe] TweakLoader on disk: {ld}")
     print(f"[probe] BSD flags: SystemHook-vphone.dylib {r['flags']['systemHook']}; launchdhook-vphone.dylib {r['flags']['launchdHook']}")
     ti = r.get("tweakInject")
     if isinstance(ti, dict):

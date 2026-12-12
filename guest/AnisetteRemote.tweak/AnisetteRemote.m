@@ -402,8 +402,18 @@ static void AROverlayBAAAttestation(id baa, ARSnapshot *s, const char *tag) {
     id anisette = ARMakeAnisetteData(s);
     if (anisette) {
         @try {
-            if ([baa respondsToSelector:NSSelectorFromString(@"updateFromAnisetteData:")]) {
-                [baa performSelector:NSSelectorFromString(@"updateFromAnisetteData:") withObject:anisette];
+            SEL updateSel = NSSelectorFromString(@"updateFromAnisetteData:");
+            Class baaClass = NSClassFromString(@"AKBAAAttestationData");
+            if (orig_baaUpdateFromAnisette && baaClass && [baa isKindOfClass:baaClass]) {
+                // Call Apple's original implementation directly. -performSelector:
+                // re-dispatches through the ObjC runtime into
+                // hooked_baaUpdateFromAnisette (we hooked this very selector), whose
+                // body calls this overlay again -> unbounded recursion -> stack
+                // overflow (observed: akd SIGILL on the stack guard, depth 2740).
+                orig_baaUpdateFromAnisette(baa, updateSel, anisette);
+            } else if ([baa respondsToSelector:updateSel]) {
+                // Only for objects whose updateFromAnisetteData: is NOT our hook.
+                [baa performSelector:updateSel withObject:anisette];
             }
         } @catch (__unused NSException *e) {}
     }

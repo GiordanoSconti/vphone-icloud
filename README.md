@@ -95,9 +95,18 @@ ElleKit, with no `frida-server` and no agent (the mint still comes from the host
 and the real iPhone). It needs three local patches to vphone-cli 2.19.0 and a clone of
 the guest; why each step exists, what to look for and the way back are in
 [docs/TXM-UPDATE.md](docs/TXM-UPDATE.md). Status (2026-12-12): system-wide injection
-verified — SystemHook and ElleKit's TweakLoader load in `akd` (through the load command)
-and in ordinary daemons (`backupd`, `aonsensed`, `watchdogd`); ElleKit loading the tweak
-itself, and the first sign-in through it, are the open items.
+verified — SystemHook and the TweakLoader load in `akd` (through the load command) and in
+ordinary daemons (`backupd`, `aonsensed`, `watchdogd`). The loader then loaded nothing, and
+the reason is found: the `TweakLoader.dylib` in the guest was this repository's own
+`guest/TweakLoader` build, which scans a folder that does not exist, not ElleKit's; step 4
+below puts ElleKit's back (a symlink). Done on the lab clone the same evening: the next
+`akd` (pid 978) took the tweak through ElleKit, no Frida — `anisette_remote.log` has its
+`BAA hooks: disableStrongDI=1` line and a first mint attempt. One tweak bug surfaced and is
+fixed: `AROverlayBAAAttestation` re-invoked the hooked `updateFromAnisetteData:` through
+`performSelector:`, re-entering its own hook without bound — `akd` took a `SIGILL` on the
+stack guard (recursion depth 2740); the overlay now calls Apple's original IMP directly.
+The first sign-in through the tweak is the open item (the bridge path: tunnel, or the plist
+pointed at `192.168.64.1`).
 
 ```bash
 # 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist
@@ -130,9 +139,23 @@ sshpass -p alpine ssh root@<guest-ip> '
   launchctl setenv VPHONE_JB_ROOT /private/var/containers/Bundle/Application/.jbroot-000114514191980C
   touch /rootfs/private/var/containers/Bundle/Application/.jbroot-000114514191980C/.tweak-daemons   # the switch, at the real jbroot (/var/jb in this shell is another folder)
   launchctl kickstart -k system/com.apple.akd; launchctl kickstart -k system/com.apple.accountsd'
-python3 deploy/akd_view_probe.py --host <guest-ip>:27042   # SystemHook patched build: True; TweakLoader, libellekit in akd
+python3 deploy/akd_view_probe.py --host <guest-ip>:27042   # SystemHook patched build: True; TweakLoader in akd
 
-# 4. the tweak (Frida agent stopped, bridge up)
+# 4. once per guest: ElleKit's own loader at the jbroot's /usr/lib/TweakLoader.dylib (in the
+#    jailbroken shell /usr/lib IS the jbroot's). Look first: ElleKit's twin link, libinjector
+#    intact (>0), DynamicLibraries a symlink (ElleKit aborts apps otherwise), ours in place (>0)
+sshpass -p alpine ssh root@<guest-ip> 'cd /usr/lib
+  ls -la TweakLoader.dylib TweakInject.dylib ellekit/ /Library/MobileSubstrate/DynamicLibraries
+  grep -a -c TweakInject ellekit/libinjector.dylib
+  grep -a -c DynamicLibraries TweakLoader.dylib'
+#    then the swap (relative link: resolves in both views) and the respawns
+sshpass -p alpine ssh root@<guest-ip> 'cd /usr/lib
+  mv TweakLoader.dylib TweakLoader.dylib.vphone-custom
+  ln -s ellekit/libinjector.dylib TweakLoader.dylib
+  launchctl kickstart -k system/com.apple.akd; launchctl kickstart -k system/com.apple.accountsd'
+python3 deploy/akd_view_probe.py --host <guest-ip>:27042   # TweakLoader on disk: ElleKit libinjector
+
+# 5. the tweak (Frida agent stopped, bridge up)
 ./deploy/run_bridge.sh &
 ./deploy/build_tweak.sh && ldid -S guest/AnisetteRemote.tweak/AnisetteRemote.dylib
 ./deploy/deploy_tweak.sh <guest-ip>
@@ -185,10 +208,17 @@ carries that prefix; without it the shell answers `No such file or directory`.
 ls -la /rootfs/usr/lib/SystemHook-vphone.dylib
 grep -c tweak-daemons /rootfs/usr/lib/SystemHook-vphone.dylib     # >0 = yes
 
-# akd's pid, and the images it carries (SystemHook, TweakLoader, libellekit, the tweak);
-# launchctl reports real paths and does not depend on the shell's view
+# which loader the jbroot's /usr/lib/TweakLoader.dylib is (no /rootfs: the bootstrap's
+# copy is the one SystemHook loads). ElleKit's is a symlink to ellekit/libinjector.dylib
+# and contains "TweakInject"; a 199312-byte regular file is this repository's
+# guest/TweakLoader build, which scans a folder that does not exist and loads nothing
+ls -la /usr/lib/TweakLoader.dylib /usr/lib/TweakInject.dylib
+grep -a -c TweakInject /usr/lib/TweakLoader.dylib                  # >0 = ElleKit's
+
+# akd's pid, and the images it carries (SystemHook, TweakLoader, libinjector, libellekit,
+# the tweak); launchctl reports real paths and does not depend on the shell's view
 pid=$(launchctl print system/com.apple.akd | awk '/pid =/ {print $3}')
-launchctl procinfo $pid | grep -E "SystemHook|TweakLoader|ellekit|TweakInject"
+launchctl procinfo $pid | grep -E "SystemHook|TweakLoader|injector|ellekit|TweakInject"
 
 # what SystemHook logged for akd: its own line, then tweakloader=… result=loaded
 grep -E "akd" /rootfs/var/mobile/Library/Caches/vphone-systemhook.log | tail -5
@@ -225,9 +255,10 @@ the guest even though nothing needs it to run.
 | `host/vphone-cli-exc-guard-ios27.patch` | Experiment: make hardened guest processes survive EXC_GUARD on an iOS 27 base / cloudOS 26.4 kernel (`VPHONE_EXC_GUARD_27=1`, then `cfw update-kernel`). The kernel change works; it was not what kept Frida out of `adid` (see `docs/STATUS.md`) |
 | `deploy/patch_frida_agent.py` | Stopgap: patches the guest's `frida-agent.dylib` (17.31.0) so Frida survives in daemons whose sandbox denies `mach_vm_remap` (`adid`, `fairplayd.H2`). Not a general fix: `accountsd` still cannot be entered (see `docs/STATUS.md`) |
 | `host/vphone-cli-mig-filter.patch` | Experiment: switch off the sandbox filter on kernel MIG routines in a test VM's kernel (`VPHONE_MIG_FILTER_OFF=1` together with `VPHONE_EXC_GUARD_27=1`, then `cfw update-kernel`), so Frida can enter daemons such as `accountsd`. Run once: the guest boots and Frida attaches to `accountsd` (see `docs/STATUS.md`) |
-| `host/vphone-cli-update-txm.patch`, `host/vphone-cli-systemhook-daemons.patch`, `host/vphone-cli-tweak-daemons-inject.patch`, `docs/TXM-UPDATE.md` | Tweaks in guest `akd`. Three local additions to vphone-cli 2.19.0: `cfw update-txm`, which replaces an installed guest's Preboot TXM in place (as `cfw update-kernel` does for the kernelcache) so `txm-exp-precheck_admission` — the TXM patch that lets injected ad-hoc dylibs reach RX — reaches a clone without the erasing restore (run: a `dlopen` of the tweak inside `akd` succeeds and its hooks fire); two opt-in guest patches that make SystemHook a load command of `akd` and `accountsd`, as vphone-cli does for `keybagd`, because `DYLD_INSERT_LIBRARIES` does not reach daemons; and a SystemHook change that makes tweak injection system-wide — ElleKit's TweakLoader into every daemon, as on Dopamine — while `<jbroot>/.tweak-daemons` exists (first run pending). `deploy/akd_view_probe.py` checks all of it from inside `akd`. The doc also has the new-VM route |
+| `host/vphone-cli-update-txm.patch`, `host/vphone-cli-systemhook-daemons.patch`, `host/vphone-cli-tweak-daemons-inject.patch`, `docs/TXM-UPDATE.md` | Tweaks in guest `akd`. Three local additions to vphone-cli 2.19.0: `cfw update-txm`, which replaces an installed guest's Preboot TXM in place (as `cfw update-kernel` does for the kernelcache) so `txm-exp-precheck_admission` — the TXM patch that lets injected ad-hoc dylibs reach RX — reaches a clone without the erasing restore (run: a `dlopen` of the tweak inside `akd` succeeds and its hooks fire); two opt-in guest patches that make SystemHook a load command of `akd` and `accountsd`, as vphone-cli does for `keybagd`, because `DYLD_INSERT_LIBRARIES` does not reach daemons; and a SystemHook change that makes tweak injection system-wide — ElleKit's TweakLoader into every daemon, as on Dopamine — while `<jbroot>/.tweak-daemons` exists (verified: `akd`, `backupd`, `aonsensed`, `watchdogd` carry the loader). `deploy/akd_view_probe.py` checks all of it from inside `akd`, including which loader `TweakLoader.dylib` is. The doc also has the new-VM route and the loader swap |
 | `docs/` | Runbook, status, architecture notes |
-| `guest/` | Earlier tweak-based approach (AnisetteRemote.tweak, TweakLoader). Not used any more |
+| `guest/AnisetteRemote.tweak/` | The tweak: `AnisetteRemote.dylib` + its ElleKit filter plist (`Executables`: akd, accountsd, Preferences), deployed with `deploy/deploy_tweak.sh` |
+| `guest/TweakLoader/` | History: an older loader of this repository. Superseded by ElleKit's `libinjector`, and it must not sit at `/usr/lib/TweakLoader.dylib` again — it scans `/var/jb/Library/MobileSubstrate/DynamicLibraries`, which no process has, so it loads nothing (that is what kept the tweak out of `akd` until 2026-12-12) |
 
 ## Logs
 
