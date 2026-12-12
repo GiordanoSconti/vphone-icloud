@@ -1,11 +1,15 @@
 # TXM pre-check admission: a new VM, or an installed guest (`cfw update-txm`)
 
-Status (2026-12-11): the new-VM route (A) uses stock vphone-cli 2.19.0. The in-place
+Status (2026-12-12): the new-VM route (A) uses stock vphone-cli 2.19.0. The in-place
 route (B), `host/vphone-cli-update-txm.patch`, built and run on the clone `labphone-txm`:
 the guest boots, and a `dlopen` of the tweak from inside `akd` (`deploy/ab_dlopen_test.py`)
-now returns a handle with the page `r-x`, `akd` alive, where before the initializer
-faulted. Injection without Frida needs a second patch, `host/vphone-cli-systemhook-daemons.patch`
-(see [Injection into akd](#injection-into-akd-systemhooks-app-gate)); first run pending.
+returns a handle with the page `r-x`, `akd` alive, where before the initializer faulted.
+Injection without Frida, with the two further patches
+(see [Injection into akd](#injection-into-akd-systemhooks-app-gate-and-systemhook-itself)),
+is verified: SystemHook and ElleKit's TweakLoader load in `akd` (load command) and in the
+daemons started after the unlock (`backupd`, `aonsensed`, `watchdogd`). ElleKit loading
+the tweak itself is the open item (`akd_view_probe.py --dlopen-tweak` asks `akd` for the
+`dlerror`).
 
 ## Why
 
@@ -263,6 +267,22 @@ sudo "$cli" cfw update-environment labphone-txm -l "$VPHONE_LIBRARY_ROOT" \
 # applied, and no error at the end
 ```
 
+What the first real run of `cfw update-environment` (2026-12-12) said, and what it means:
+
+- `system-launchdaemons-boot-environment: patch step failed … usr/lib/SystemHook-vphone.dylib:
+  Operation not permitted` — the guest's `SystemHook-vphone.dylib` carried the `uchg`
+  (UF_IMMUTABLE) flag (not set by vphone-cli; most likely copied with the file's attributes
+  by an earlier sync), so the installer's `rename` over it failed and the old build stayed,
+  run after run. `chflags nouchg /rootfs/usr/lib/SystemHook-vphone.dylib` in the guest
+  (root), then the update replaced it. `akd_view_probe.py` prints the BSD flags of both
+  hook dylibs.
+- `LC_LOAD_WEAK_DYLIB /usr/lib/SystemHook-vphone.dylib -> akd` — the load command is in;
+  from then on `akd` carries SystemHook at every start, with no `setenv`.
+- `system-accountsd-exp-systemhook: … load-command padding at 0xa40 is not empty` —
+  `accountsd`'s header has no room for another load command (the limit upstream met with
+  SpringBoard). `accountsd` relies on the global environment instead; the declaration can
+  stay off.
+
 Then [start the guest and turn the tweaks on](#starting-the-guest-with-tweaks-on).
 The check that covers both patches at once, from the Mac:
 
@@ -306,6 +326,16 @@ launchctl kickstart -k system/com.apple.akd         # respawn with the loader
 launchctl kickstart -k system/com.apple.accountsd
 grep -E "akd|accountsd" /var/mobile/Library/Caches/vphone-systemhook.log | tail -4
 ```
+
+**With a passcode, the first `akd` of the boot has no tweak.** `akd` starts early (pid
+≈ 200) while the user data volume — jbroot, marker, TweakLoader — is still locked, so
+SystemHook finds no marker and keeps the gate closed; the same holds for every daemon
+started before the unlock. Daemons started afterwards get the loader. So the kickstarts
+above are not optional on a passcode guest: after the unlock they put the hooks back in the
+early daemons, the way [PASSCODE.md](PASSCODE.md#after-every-reboot) reloads the package
+environment's own daemons. (Measured: `akd` pid 198 had SystemHook alone; after
+`launchctl kickstart -k system/com.apple.akd`, pid 748 had SystemHook and
+`TweakLoader.dylib`, `result=loaded`.)
 
 The marker survives reboots; `rm /rootfs/private/var/containers/Bundle/Application/.jbroot-000114514191980C/.tweak-daemons` and a restart of the daemon
 (or a reboot) puts upstream's app-only gate back. `DISABLE_TWEAKS=1` in a process's

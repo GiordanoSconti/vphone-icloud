@@ -94,8 +94,10 @@ The tweak route: `AnisetteRemote.dylib` hooks `akd` by itself at every start, th
 ElleKit, with no `frida-server` and no agent (the mint still comes from the host bridge
 and the real iPhone). It needs three local patches to vphone-cli 2.19.0 and a clone of
 the guest; why each step exists, what to look for and the way back are in
-[docs/TXM-UPDATE.md](docs/TXM-UPDATE.md). Status: the chain is verified up to SystemHook
-inside `akd`; the TweakLoader step and the first sign-in through the tweak are pending.
+[docs/TXM-UPDATE.md](docs/TXM-UPDATE.md). Status (2026-12-12): system-wide injection
+verified — SystemHook and ElleKit's TweakLoader load in `akd` (through the load command)
+and in ordinary daemons (`backupd`, `aonsensed`, `watchdogd`); ElleKit loading the tweak
+itself, and the first sign-in through it, are the open items.
 
 ```bash
 # 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist
@@ -137,9 +139,33 @@ python3 deploy/akd_view_probe.py --host <guest-ip>:27042   # SystemHook patched 
 python3 deploy/tweak_loaded_probe.py --host <guest-ip>:27042 --process akd --match AnisetteRemote
 ```
 
-The two `launchctl setenv` do not survive a reboot (a bootstrap LaunchDaemon for them is
-next); the marker does. A guest with a passcode loads its package environment only after
-the unlock: [docs/PASSCODE.md](docs/PASSCODE.md).
+**After every boot, by hand (for now).** Two things do not take care of themselves:
+
+- The two `launchctl setenv` do not survive a reboot; the marker and the load command in
+  `akd` do. A bootstrap LaunchDaemon for the `setenv` is next.
+- **With a passcode, the first `akd` of the boot carries no tweak.** `akd` starts early
+  (pid ≈ 200), while the user data volume — where the jbroot, the marker and the
+  TweakLoader live — is still locked: SystemHook finds no marker there and keeps the gate
+  closed, and so does every other daemon that starts before the unlock. Daemons started
+  after the unlock (`backupd`, `aonsensed`, …) get the loader. So after the unlock, the
+  hooks in the early daemons have to be put back by hand: `launchctl kickstart -k
+  system/com.apple.akd` (and `accountsd`), as [docs/PASSCODE.md](docs/PASSCODE.md) already
+  does for the package environment's own daemons. A guest without a passcode is not
+  affected the same way, but a kickstart after boot costs nothing.
+
+```bash
+# guest, root, after the unlock — the whole post-boot step in one go
+sshpass -p alpine ssh root@<guest-ip> '
+  launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib
+  launchctl setenv VPHONE_JB_ROOT /private/var/containers/Bundle/Application/.jbroot-000114514191980C
+  launchctl kickstart -k system/com.apple.akd; launchctl kickstart -k system/com.apple.accountsd'
+```
+
+Two things seen on the way, both in the doc: `cfw update-environment` cannot replace a
+`SystemHook-vphone.dylib` that carries the `uchg` flag (it fails with "Operation not
+permitted" and keeps the old one) — `chflags nouchg /rootfs/usr/lib/SystemHook-vphone.dylib`
+in the guest, then run it again; and `accountsd`'s Mach-O header has no room for the load
+command, so `accountsd` relies on the global environment.
 
 ### Checking without Frida
 

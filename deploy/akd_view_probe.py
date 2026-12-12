@@ -90,6 +90,24 @@ function execTimeEnv(needle) {
   const end = text.indexOf('\0', at);
   return text.substring(at, end < 0 ? text.length : end);
 }
+// BSD file flags (struct stat, 64-bit inodes: st_flags at +116). An immutable or
+// restricted flag on a file is what makes the host's replace of it fail with EPERM.
+function fileFlags(path) {
+  const st = new NativeFunction(sym('stat'), 'int', ['pointer', 'pointer']);
+  const buf = Memory.alloc(256);
+  if (st(Memory.allocUtf8String(path), buf) !== 0) return 'stat failed';
+  const flags = buf.add(116).readU32();
+  const names = [];
+  if (flags & 0x00000002) names.push('uchg (UF_IMMUTABLE)');
+  if (flags & 0x00000001) names.push('nodump');
+  if (flags & 0x00000004) names.push('uappnd');
+  if (flags & 0x00008000) names.push('hidden');
+  if (flags & 0x00020000) names.push('schg (SF_IMMUTABLE)');
+  if (flags & 0x00040000) names.push('sappnd');
+  if (flags & 0x00080000) names.push('restricted (SF_RESTRICTED)');
+  if (flags & 0x00400000) names.push('dataless');
+  return '0x' + flags.toString(16) + (names.length ? ' = ' + names.join(', ') : ' (none)');
+}
 function dyldPolicy() {
   const f = sym('amfi_check_dyld_policy_self');
   if (!f) return 'symbol not found';
@@ -98,7 +116,37 @@ function dyldPolicy() {
   const rc = fn(0, out);
   return rc === 0 ? '0x' + out.readU64().toString(16) : 'rc=' + rc;
 }
+// The tweak folder as this process can read it, and the tweak's filter plist.
+function tweakInject(root) {
+  const dir = root + '/usr/lib/TweakInject';
+  const out = { dir: dir, entries: [], plist: null };
+  try {
+    const names = File.readAllText ? null : null;
+  } catch (e) {}
+  // Frida has no directory listing: probe the names we expect.
+  for (const name of ['AnisetteRemote.dylib', 'AnisetteRemote.plist']) {
+    const path = dir + '/' + name;
+    const readable = access(Memory.allocUtf8String(path), 4) === 0; // R_OK
+    out.entries.push({ name: name, exists: exists(path), readable: readable });
+  }
+  try { out.plist = File.readAllText(dir + '/AnisetteRemote.plist'); } catch (e) { out.plist = 'unreadable: ' + e.message; }
+  return out;
+}
 rpc.exports = {
+  dlopenTweak(path) {
+    const dlopen = new NativeFunction(sym('dlopen'), 'pointer', ['pointer', 'int']);
+    const dlerror = new NativeFunction(sym('dlerror'), 'pointer', []);
+    const before = Process.enumerateModules().length;
+    const handle = dlopen(Memory.allocUtf8String(path), 2 | 8); // RTLD_NOW | RTLD_GLOBAL
+    const err = dlerror();
+    return {
+      handle: handle.toString(),
+      error: err.isNull() ? null : err.readUtf8String(),
+      modulesBefore: before,
+      modulesAfter: Process.enumerateModules().length,
+      loaded: Process.enumerateModules().some(m => m.path === path || m.path.endsWith('/AnisetteRemote.dylib')),
+    };
+  },
   report() {
     // SystemHook takes the bootstrap root from VPHONE_JB_ROOT (the real jbroot
     // path, /private/var/containers/Bundle/Application/.jbroot-…); /var/jb is
@@ -128,6 +176,11 @@ rpc.exports = {
       mainSegments: safely('segments', mainSegments),
       insertAtExec: safely('procargs', () => execTimeEnv('DYLD_INSERT_LIBRARIES=')),
       dyldPolicy: safely('dyld policy', dyldPolicy),
+      tweakInject: safely('tweakinject', () => tweakInject(root)),
+      flags: {
+        systemHook: safely('flags', () => fileFlags('/usr/lib/SystemHook-vphone.dylib')),
+        launchdHook: safely('flags', () => fileFlags('/usr/lib/launchdhook-vphone.dylib')),
+      },
       files: seen,
       systemHookIsPatchedBuild: contains(paths.systemHook, '.tweak-daemons'),
       systemhookLog: tail('/var/mobile/Library/Caches/vphone-systemhook.log', 12),
@@ -143,6 +196,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="192.168.64.11:27042", help="guest frida-server host:port")
     ap.add_argument("--process", default="akd")
+    ap.add_argument("--dlopen-tweak", action="store_true",
+                    help="also dlopen the tweak inside the process and report handle/dlerror (loads it for real)")
     a = ap.parse_args()
     dev = frida.get_device_manager().add_remote_device(a.host)
     try:
@@ -154,6 +209,9 @@ def main():
         script = session.create_script(JS)
         script.load()
         r = script.exports_sync.report()
+        d = None
+        if a.dlopen_tweak:
+            d = script.exports_sync.dlopen_tweak(r["root"] + "/usr/lib/TweakInject/AnisetteRemote.dylib")
     finally:
         try:
             session.detach()
@@ -174,6 +232,17 @@ def main():
         print(f"[probe] segments: {ms}")
     print(f"[probe] hook modules loaded in {a.process}: {r['loadedHookModules'] or 'none'}")
     print(f"[probe] SystemHook on disk is the patched build (has '.tweak-daemons'): {r['systemHookIsPatchedBuild']}")
+    print(f"[probe] BSD flags: SystemHook-vphone.dylib {r['flags']['systemHook']}; launchdhook-vphone.dylib {r['flags']['launchdHook']}")
+    ti = r.get("tweakInject")
+    if isinstance(ti, dict):
+        print(f"[probe] {ti['dir']}:")
+        for e in ti["entries"]:
+            print(f"   {'present' if e['exists'] else 'MISSING'} {'readable' if e['readable'] else 'NOT readable'}  {e['name']}")
+        print("[probe] AnisetteRemote.plist as akd reads it: " + (ti["plist"] or "").strip().replace("\n", " ")[:400])
+    else:
+        print(f"[probe] TweakInject: {ti}")
+    if d is not None:
+        print(f"[probe] dlopen of the tweak inside {a.process}: handle={d['handle']} error={d['error']} loaded={d['loaded']} modules {d['modulesBefore']}->{d['modulesAfter']}")
     print("[probe] files, as akd sees them:")
     for k, v in r["files"].items():
         print(f"   {'present' if v['exists'] else 'MISSING'}  {v['path']}")
