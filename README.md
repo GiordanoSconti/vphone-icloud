@@ -88,6 +88,59 @@ One changed instruction in the guest's SEP firmware makes it work:
 [docs/PASSCODE.md](docs/PASSCODE.md) has the steps, the way back and the warnings.
 No firmware is distributed here, and the passcode is weaker than on a real iPhone.
 
+## Tweaks in the guest, without Frida
+
+The tweak route: `AnisetteRemote.dylib` hooks `akd` by itself at every start, through
+ElleKit, with no `frida-server` and no agent (the mint still comes from the host bridge
+and the real iPhone). It needs three local patches to vphone-cli 2.19.0 and a clone of
+the guest; why each step exists, what to look for and the way back are in
+[docs/TXM-UPDATE.md](docs/TXM-UPDATE.md). Status: the chain is verified up to SystemHook
+inside `akd`; the TweakLoader step and the first sign-in through the tweak are pending.
+
+```bash
+# 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist
+cd <vphone-cli 2.19.0 sources>
+P=<this repository>/host
+patch -p1 < $P/vphone-cli-update-txm.patch
+patch -p1 < $P/vphone-cli-systemhook-daemons.patch
+patch -p1 < $P/vphone-cli-tweak-daemons-inject.patch
+xcodebuild -workspace VPhone.xcworkspace -scheme VPhone -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/XcodeBundle build
+bundle=$PWD/.build/XcodeBundle/Build/Products/Debug/VPhone.bundle
+sudo "$bundle/Contents/MacOS/vphone-escalator" allow "$bundle/Contents/MacOS/vphone-vm"
+cli="$bundle/Contents/MacOS/vphone-cli"
+"$cli" host preflight
+
+# 2. a clone of the guest, the TXM in place, SystemHook as a load command of akd/accountsd
+export VPHONE_LIBRARY_ROOT=/Volumes/vphone-lib/vphone-data/machines   # the folder that holds the VM folders
+"$cli" vm clone labphone-guards labphone-txm --new-identity
+"$cli" fw set-patches labphone-txm --allow txm-exp-precheck_admission \
+       --allow system-akd-exp-systemhook --allow system-accountsd-exp-systemhook
+sudo "$cli" cfw update-txm labphone-txm -l "$VPHONE_LIBRARY_ROOT"
+sudo mkdir -p /Volumes/vphone-lib/vphone-cfw-work && sudo chown root:wheel /Volumes/vphone-lib/vphone-cfw-work && sudo chmod 700 /Volumes/vphone-lib/vphone-cfw-work
+sudo "$cli" cfw update-environment labphone-txm -l "$VPHONE_LIBRARY_ROOT" --work-parent /Volumes/vphone-lib/vphone-cfw-work
+"$cli" fw patches labphone-txm            # TXM: precheck_admission; guest: the two systemhook patches
+
+# 3. launch from THIS bundle (it syncs the hook dylibs into the guest), then turn the tweaks on
+"$cli" vm launch labphone-txm
+sshpass -p alpine ssh root@<guest-ip> '
+  launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib
+  launchctl setenv VPHONE_JB_ROOT /private/var/containers/Bundle/Application/.jbroot-000114514191980C
+  touch /var/jb/.tweak-daemons
+  launchctl kickstart -k system/com.apple.akd; launchctl kickstart -k system/com.apple.accountsd'
+python3 deploy/akd_view_probe.py --host <guest-ip>:27042   # SystemHook patched build: True; TweakLoader, libellekit in akd
+
+# 4. the tweak (Frida agent stopped, bridge up)
+./deploy/run_bridge.sh &
+./deploy/build_tweak.sh && ldid -S guest/AnisetteRemote.tweak/AnisetteRemote.dylib
+./deploy/deploy_tweak.sh <guest-ip>
+python3 deploy/tweak_loaded_probe.py --host <guest-ip>:27042 --process akd --match AnisetteRemote
+```
+
+The two `launchctl setenv` do not survive a reboot (a bootstrap LaunchDaemon for them is
+next); the marker does. A guest with a passcode loads its package environment only after
+the unlock: [docs/PASSCODE.md](docs/PASSCODE.md).
+
 ## Layout
 
 | Path | Role |
