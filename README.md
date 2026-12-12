@@ -126,7 +126,7 @@ sudo "$cli" cfw update-environment labphone-txm -l "$VPHONE_LIBRARY_ROOT" --work
 sshpass -p alpine ssh root@<guest-ip> '
   launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib
   launchctl setenv VPHONE_JB_ROOT /private/var/containers/Bundle/Application/.jbroot-000114514191980C
-  touch /var/jb/.tweak-daemons
+  touch /rootfs/private/var/containers/Bundle/Application/.jbroot-000114514191980C/.tweak-daemons   # the switch, at the real jbroot (/var/jb in this shell is another folder)
   launchctl kickstart -k system/com.apple.akd; launchctl kickstart -k system/com.apple.accountsd'
 python3 deploy/akd_view_probe.py --host <guest-ip>:27042   # SystemHook patched build: True; TweakLoader, libellekit in akd
 
@@ -146,29 +146,36 @@ the unlock: [docs/PASSCODE.md](docs/PASSCODE.md).
 The probes above (`akd_view_probe.py`, `tweak_loaded_probe.py`, `svc_completion_probe.py`,
 `ab_dlopen_test.py`) attach to `akd` with Frida because that is the one way to see the
 filesystem and the loaded images *as `akd` sees them*. They are diagnostics: the chain runs
-without Frida, and it can be checked from inside the guest too (SSH, root):
+without Frida, and it can be checked from inside the guest too (SSH, root).
+
+RootHide's dual view first: in a jailbroken shell, `/usr/lib` and `/var/mobile/Library/Caches`
+are the bootstrap's copies (that is where `TweakInject` lives), while the system daemons
+read and write the real ones. The real root is at **`/rootfs`**, so every system path below
+carries that prefix; without it the shell answers `No such file or directory`.
 
 ```bash
-# the SystemHook on disk is the patched build (gate with the marker)
-grep -c tweak-daemons /usr/lib/SystemHook-vphone.dylib            # >0 = yes
+# the SystemHook on disk is the patched build (gate with the marker); the date tells
+# which build it is (the one installed with the VM, or the one the last launch synced)
+ls -la /rootfs/usr/lib/SystemHook-vphone.dylib
+grep -c tweak-daemons /rootfs/usr/lib/SystemHook-vphone.dylib     # >0 = yes
 
-# akd's pid, and the images it carries (SystemHook, TweakLoader, libellekit, the tweak)
+# akd's pid, and the images it carries (SystemHook, TweakLoader, libellekit, the tweak);
+# launchctl reports real paths and does not depend on the shell's view
 pid=$(launchctl print system/com.apple.akd | awk '/pid =/ {print $3}')
 launchctl procinfo $pid | grep -E "SystemHook|TweakLoader|ellekit|TweakInject"
 
 # what SystemHook logged for akd: its own line, then tweakloader=… result=loaded
-grep -E "akd" /var/mobile/Library/Caches/vphone-systemhook.log | tail -5
+grep -E "akd" /rootfs/var/mobile/Library/Caches/vphone-systemhook.log | tail -5
 
 # what the tweak logged: "installing hooks (bridge=http://192.168.64.1:6972 …)"
-tail -3 /var/mobile/Library/Caches/anisette_remote.log
+tail -3 /rootfs/var/mobile/Library/Caches/anisette_remote.log
 ```
 
-One caveat, RootHide's dual view: the two logs in `/var/mobile/Library/Caches/` are
-written by system daemons, and the copy a jailbroken shell sees can be another one (an
-`scp` of `anisette_remote.log` came back empty once). `launchctl procinfo` has no such
-problem, so it is the check to trust; when a log looks empty or stale from the shell,
-Frida (`akd_view_probe.py`) reads `akd`'s copy. That is the reason to keep `frida-server`
-in the guest even though nothing needs it to run.
+The same applies the other way round: a file copied over SSH to `/Library/Preferences/` or
+`/var/mobile/Library/Caches/` lands in the bootstrap's copy, which `akd` never sees — write
+it under `/rootfs/…` instead. When a check from the shell still looks off, Frida
+(`akd_view_probe.py`) reads `akd`'s own view; that is the reason to keep `frida-server` in
+the guest even though nothing needs it to run.
 
 ## Layout
 

@@ -224,8 +224,10 @@ the VM, so a launch from the old bundle puts the old SystemHook back
 
 The jbroot in this guest is `/private/var/containers/Bundle/Application/.jbroot-…`
 (SystemHook reads it from `VPHONE_JB_ROOT`; `/var/jb` is only its fallback and does
-not exist in a daemon's view). From the jailbroken shell `/var/jb` is that folder, so
-`touch /var/jb/.tweak-daemons` lands in the right place. The force-admit TXM must
+not exist in a daemon's view). In the jailbroken shell `/var/jb` is only a folder inside the
+bootstrap (`jbroot/var/jb`), so a marker put there is not seen; the real root is at `/rootfs`:
+`touch /rootfs/private/var/containers/Bundle/Application/.jbroot-000114514191980C/.tweak-daemons`.
+The force-admit TXM must
 already be in place: under native classification the tweak's pages never become
 executable in these hosts.
 
@@ -299,13 +301,13 @@ unlocked: unlock it, then load them through the control socket as in
 # guest, over SSH (sshpass -p alpine ssh root@<guest-ip>)
 launchctl setenv DYLD_INSERT_LIBRARIES /usr/lib/SystemHook-vphone.dylib   # reaches the respawns the hooks miss; lost at reboot
 launchctl setenv VPHONE_JB_ROOT /private/var/containers/Bundle/Application/.jbroot-000114514191980C
-touch /var/jb/.tweak-daemons        # the switch: SystemHook reads it at every process start
+touch /rootfs/private/var/containers/Bundle/Application/.jbroot-000114514191980C/.tweak-daemons   # the switch; the real jbroot, via /rootfs
 launchctl kickstart -k system/com.apple.akd         # respawn with the loader
 launchctl kickstart -k system/com.apple.accountsd
 grep -E "akd|accountsd" /var/mobile/Library/Caches/vphone-systemhook.log | tail -4
 ```
 
-The marker survives reboots; `rm /var/jb/.tweak-daemons` and a restart of the daemon
+The marker survives reboots; `rm /rootfs/private/var/containers/Bundle/Application/.jbroot-000114514191980C/.tweak-daemons` and a restart of the daemon
 (or a reboot) puts upstream's app-only gate back. `DISABLE_TWEAKS=1` in a process's
 environment and ElleKit's safe mode still skip injection as before.
 
