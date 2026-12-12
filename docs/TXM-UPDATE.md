@@ -27,8 +27,11 @@ killed for a code-signing Invalid Page. Fixed by heap-promoting each wrapper wit
 monitor killed `akd` — the same reason the XPC *service* hooks are off on iOS 27.2. The
 asynchronous attestation/signing completion hooks on the controller are therefore off by
 default now (pref `hookAsyncCompletions`); the synchronous
-`attestationDataForRequestData:error:` hook and the BAA/anisette overlay carry the mint.
-Completing an Apple ID sign-in on this synchronous path is the remaining item.
+`attestationDataForRequestData:error:` hook and the BAA/anisette overlay carry the mint. To
+match the resident Frida agent, the tweak now also hooks `AKNativeAnisetteService` (the
+engine akd actually uses behind the controller facade): `_tq_anisetteData…`, the fetch and
+legacy completions (short-circuited), and `_isProcessExemptedFromVMBAA → YES`, so the local
+ADI that fails with -45017 is never consulted. Completing the sign-in is the remaining item.
 
 ## Why
 

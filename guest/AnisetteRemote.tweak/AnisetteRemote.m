@@ -356,6 +356,16 @@ static void (*orig_anisetteDataForURLRequestCompletion)(id, SEL, id, id) = NULL;
 static void (*orig_fetchAnisetteCompletion)(id, SEL, BOOL, id) = NULL;
 static void (*orig_fetchAnisetteCompletionInternal)(id, SEL, BOOL, id) = NULL;
 static void (*orig_provisionWithCompletion)(id, SEL, id) = NULL;
+// AKNativeAnisetteService: the engine akd actually uses on this VM. The
+// AKAnisetteProvisioningController hooked above is a facade; akd routes
+// AKAnisetteProvisioningService → _nativeAnisetteService → local ADI, which
+// fails on the guest (AKUnderlyingADIErrors -45017). Serve the remote snapshot
+// here so the local ADI is never consulted. (Mirrors deploy/agent-src/agent.js.)
+static id (*orig_nasTqRoutingLastKnown)(id, SEL, NSError **) = NULL;
+static id (*orig_nasTqForDSID)(id, SEL, id, NSError **) = NULL;
+static void (*orig_nasFetchCompletion)(id, SEL, BOOL, id) = NULL;
+static void (*orig_nasLegacyForDSID)(id, SEL, id, id) = NULL;
+static BOOL (*orig_nasExemptVMBAA)(id, SEL) = NULL;
 static NSString *(*orig_uniqueDeviceIdentifier)(id, SEL) = NULL;
 static NSString *(*orig_serverFriendlyDescription)(id, SEL) = NULL;
 static NSString *(*orig_localUserUUID)(id, SEL) = NULL;
@@ -568,6 +578,65 @@ static void hooked_provisionWithCompletion(id self, SEL _cmd, id completion) {
         return;
     }
     if (orig_provisionWithCompletion) orig_provisionWithCompletion(self, _cmd, completion);
+}
+
+// --- AKNativeAnisetteService (the engine akd uses) ---
+// All synchronous or short-circuit: a made AKAnisetteData is returned / the
+// completion is fired in place, inside the hook's own frame, so there is no
+// escaping NSXPC reply block to re-invoke (the crash class that disabled the
+// controller attestation completions does not arise here).
+static id hooked_nasTqRoutingLastKnown(id self, SEL _cmd, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.mdM.length) {
+        id made = ARMakeAnisetteData(s);
+        if (made) {
+            if (error) *error = nil;
+            ar_log(@"NAS _tq_…RoutingInfoForLastKnownDSID: short-circuit remote");
+            return made;
+        }
+    }
+    return orig_nasTqRoutingLastKnown ? orig_nasTqRoutingLastKnown(self, _cmd, error) : nil;
+}
+
+static id hooked_nasTqForDSID(id self, SEL _cmd, id dsid, NSError **error) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.mdM.length) {
+        id made = ARMakeAnisetteData(s);
+        if (made) {
+            if (error) *error = nil;
+            ar_log(@"NAS _tq_anisetteDataForDSID: short-circuit remote");
+            return made;
+        }
+    }
+    return orig_nasTqForDSID ? orig_nasTqForDSID(self, _cmd, dsid, error) : nil;
+}
+
+static void hooked_nasFetchCompletion(id self, SEL _cmd, BOOL provision, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(provision);
+    ar_log(@"NAS fetchAnisetteDataAndProvisionIfNecessary:withCompletion: provision=%d", (int)provision);
+    if (s.mdM.length && completion) {
+        id made = ARMakeAnisetteData(s);
+        ARCallBlockObjErr(completion, made, nil);
+        return;
+    }
+    if (orig_nasFetchCompletion) orig_nasFetchCompletion(self, _cmd, provision, completion);
+}
+
+static void hooked_nasLegacyForDSID(id self, SEL _cmd, id dsid, id completion) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    ar_log(@"NAS legacyAnisetteDataForDSID:withCompletion:");
+    if (s.mdM.length && completion) {
+        id made = ARMakeAnisetteData(s);
+        ARCallBlockObjErr(completion, made, nil);
+        return;
+    }
+    if (orig_nasLegacyForDSID) orig_nasLegacyForDSID(self, _cmd, dsid, completion);
+}
+
+static BOOL hooked_nasExemptVMBAA(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    ar_log(@"_isProcessExemptedFromVMBAA → YES");
+    return YES;
 }
 
 static NSString *hooked_uniqueDeviceIdentifier(id self, SEL _cmd) {
@@ -1083,6 +1152,28 @@ static void ARInstallHooks(void) {
                                     (IMP)hooked_fetchSignedDeviceInfo,
                                     (IMP *)&orig_fetchSignedDeviceInfo);
         }
+    }
+
+    // AKNativeAnisetteService: the engine akd ACTUALLY uses on this VM (the
+    // controller above is a facade that routes here, then into the local ADI
+    // which fails with -45017). Serving the snapshot here is what lets sign-in
+    // proceed. All hooks are synchronous / short-circuit, so none re-invoke an
+    // escaping NSXPC reply block. Mirrors deploy/agent-src/agent.js.
+    Class nas = NSClassFromString(@"AKNativeAnisetteService");
+    if (nas) {
+        ARReplaceInstanceMethod(nas, NSSelectorFromString(@"_tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:"),
+                                (IMP)hooked_nasTqRoutingLastKnown, (IMP *)&orig_nasTqRoutingLastKnown);
+        ARReplaceInstanceMethod(nas, NSSelectorFromString(@"_tq_anisetteDataForDSID:withError:"),
+                                (IMP)hooked_nasTqForDSID, (IMP *)&orig_nasTqForDSID);
+        ARReplaceInstanceMethod(nas, NSSelectorFromString(@"fetchAnisetteDataAndProvisionIfNecessary:withCompletion:"),
+                                (IMP)hooked_nasFetchCompletion, (IMP *)&orig_nasFetchCompletion);
+        ARReplaceInstanceMethod(nas, NSSelectorFromString(@"legacyAnisetteDataForDSID:withCompletion:"),
+                                (IMP)hooked_nasLegacyForDSID, (IMP *)&orig_nasLegacyForDSID);
+        ARReplaceInstanceMethod(nas, NSSelectorFromString(@"_isProcessExemptedFromVMBAA"),
+                                (IMP)hooked_nasExemptVMBAA, (IMP *)&orig_nasExemptVMBAA);
+        ar_log(@"AKNativeAnisetteService hooks installed (the engine akd uses)");
+    } else {
+        ar_log(@"AKNativeAnisetteService not loaded yet");
     }
 
     // The XPC service's methods. Off unless the plist says hookXPCService=YES:

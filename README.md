@@ -120,8 +120,11 @@ then the wrapper's own call to the original completion (an NSXPC reply block, in
 reason the XPC *service* hooks are off on iOS 27.2. So the asynchronous attestation/signing
 completion hooks on the controller are now off by default too (pref `hookAsyncCompletions`);
 the synchronous `attestationDataForRequestData:error:` hook and the BAA/anisette overlay
-carry the mint without them. Completing an Apple ID sign-in on this synchronous path is the
-remaining item.
+carry the mint without them. To match what the resident Frida agent does (which does reach
+sign-in), the tweak now also hooks `AKNativeAnisetteService` — the engine akd actually uses,
+behind the controller facade — short-circuiting `_tq_anisetteData…`, the fetch/legacy
+completions and `_isProcessExemptedFromVMBAA → YES`, so the local ADI (which fails -45017)
+is never consulted. Completing the Apple ID sign-in is the remaining item.
 
 ```bash
 # 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist
