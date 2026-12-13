@@ -10,6 +10,8 @@
 			<string>accountsd</string>
 			<string>Preferences</string>
 			<string>appstored</string>
+			<string>itunesstored</string>
+			<string>storekitd</string>
 		</array>
 		<key>Frameworks</key>
 		<array>

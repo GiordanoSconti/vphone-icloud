@@ -832,6 +832,22 @@ static BOOL ARReplaceInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *outOrig
     return YES;
 }
 
+// Class-method variant (for +[NSPropertyListSerialization …]).
+static BOOL ARReplaceClassMethod(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+    NSString *key = [NSString stringWithFormat:@"+%@|%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+    if ([ARSwizzledKeys() containsObject:key]) return NO;
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) {
+        ar_log(@"class method missing +[%@ %@]", NSStringFromClass(cls), NSStringFromSelector(sel));
+        return NO;
+    }
+    IMP prev = method_setImplementation(m, newImp);
+    if (outOrig) *outOrig = prev;
+    [ARSwizzledKeys() addObject:key];
+    ar_log(@"hooked +[%@ %@]", NSStringFromClass(cls), NSStringFromSelector(sel));
+    return YES;
+}
+
 static id (*orig_anisetteDataWithError)(id, SEL, NSError **) = NULL;
 static id (*orig_anisetteDataForURLRequestError)(id, SEL, id, NSError **) = NULL;
 static id (*orig_fetchAnisetteError)(id, SEL, BOOL, NSError **) = NULL;
@@ -1939,6 +1955,71 @@ static id hooked_amsDataTask6(id self, SEL _cmd, id request, id a, id b, id comp
     return o ? ((id (*)(id, SEL, id, id, id, id))o)(self, _cmd, request, a, b, nc) : nil;
 }
 
+// Transport-agnostic capture: every buyProduct reply is a (binary) plist decoded
+// via +[NSPropertyListSerialization propertyListWithData:options:format:error:].
+// Hook it and log any decoded dict carrying buyProduct keys — this catches the
+// verdict no matter which networking stack (AMSURLSession / NSURLSession / other)
+// delivered it. (The resident Frida bridge used the same point.)
+static IMP orig_plistWithData = NULL;
+static id hooked_plistWithData(Class self, SEL _cmd, id data, NSUInteger opts, void *fmt, NSError **err) {
+    id result = orig_plistWithData
+        ? ((id (*)(Class, SEL, id, NSUInteger, void *, NSError **))orig_plistWithData)(self, _cmd, data, opts, fmt, err)
+        : nil;
+    @try {
+        if ([result isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *d = result;
+            if (d[@"failureType"] || d[@"songList"] || d[@"dialog"] || d[@"customerMessage"] ||
+                d[@"download-queue-item-count"] || d[@"jingleDocType"] || d[@"cancel-purchase-batch"]) {
+                NSString *s = [d description];
+                if (s.length > 2200) s = [s substringToIndex:2200];
+                ar_log(@"BUY [plist] %@", s);
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return result;
+}
+
+// +[AMSAnisette _headersForRequest:account:type:] — for type 2 the store wants the
+// iTunes AMD anisette headers (X-Apple-AMD / X-Apple-AMD-M), the "SP" machine step
+// of buyProduct (customerMessage "AMD-Action:buyProduct:SP"). The SEP-less guest
+// can't build them, so relay to the phone's AMSAnisette (mirrors fp_sap_bridge.py's
+// anisette2) and return those headers. Other types fall through to the original.
+static IMP orig_amsAnisetteHeaders = NULL;
+static id hooked_amsAnisetteHeaders(Class self, SEL _cmd, id req, id account, long type) {
+    @try {
+        if (type == 2) {
+            NSString *url = ARRequestURL(req) ?: @"";
+            NSDictionary *h = @{ @"X-Anisette-URL": url };
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/mescal/anisette2"],
+                                      h, nil, &status);
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]] && [j[@"ok"] boolValue]) {
+                    id hdrs = j[@"headers"];
+                    if ([hdrs isKindOfClass:[NSDictionary class]] && [(NSDictionary *)hdrs count] > 0) {
+                        ar_log(@"anisette2 (AMD) type=2 url=%@ -> injected %lu header(s)",
+                               url, (unsigned long)[(NSDictionary *)hdrs count]);
+                        return hdrs;
+                    }
+                }
+            }
+            ar_log(@"anisette2 (AMD) type=2 relay failed status=%ld — falling back to local", (long)status);
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_amsAnisetteHeaders
+        ? ((id (*)(Class, SEL, id, id, long))orig_amsAnisetteHeaders)(self, _cmd, req, account, type)
+        : nil;
+}
+
+static void ARInstallAMSAnisette(void) {
+    if (orig_amsAnisetteHeaders) return;
+    Class amsAni = NSClassFromString(@"AMSAnisette");
+    if (!amsAni) return;                    // AppleMediaServices not loaded yet
+    ARReplaceClassMethod(amsAni, NSSelectorFromString(@"_headersForRequest:account:type:"),
+                         (IMP)hooked_amsAnisetteHeaders, &orig_amsAnisetteHeaders);
+}
+
 static BOOL gBuyHooked = NO;
 static BOOL gBuyScanned = NO;
 static void ARInstallBuyObserver(void) {
@@ -1955,6 +2036,13 @@ static void ARInstallBuyObserver(void) {
     if (orig_amsCompleteTask) hooked++;
     else if ([sc instancesRespondToSelector:funnel] &&
              ARReplaceInstanceMethod(sc, funnel, (IMP)hooked_amsCompleteTask, &orig_amsCompleteTask)) hooked++;
+
+    // Transport-agnostic: hook the plist decoder so the buyProduct reply is caught
+    // regardless of which networking stack delivered it (proven by the Frida bridge).
+    Class plc = NSClassFromString(@"NSPropertyListSerialization");
+    if (plc && !orig_plistWithData &&
+        ARReplaceClassMethod(plc, NSSelectorFromString(@"propertyListWithData:options:format:error:"),
+                             (IMP)hooked_plistWithData, &orig_plistWithData)) hooked++;
 
     // Secondary: any explicit …Request:…:completion: method (none on this build;
     // keeps the completion-wrap path available on other AMS versions).
@@ -2005,6 +2093,7 @@ static void ARImageLoadCb(const struct mach_header *mh, intptr_t slide) {
     (void)mh; (void)slide;
     if (ARPaymentFixLegacy() && !gPaymentSheetHooked) ARInstallPaymentSheetFix();
     if (ARMescalRelay()      && !gMescalHooked)       ARInstallMescalRelay();
+    if (ARMescalRelay()      && !orig_amsAnisetteHeaders) ARInstallAMSAnisette();
     if (ARLogBuyProduct() && ARIsStoreClient() && !gBuyHooked) ARInstallBuyObserver();
 }
 
@@ -2264,6 +2353,8 @@ static void ARInstallHooks(void) {
 
     // Mescal (FairPlay SAP) relay for the App Store "Get"/buyProduct path.
     if (ARMescalRelay()) ARInstallMescalRelay();
+    // iTunes AMD anisette (X-Apple-AMD*) for the buyProduct SP machine step.
+    if (ARMescalRelay()) ARInstallAMSAnisette();
 
     // buyProduct response observer (store clients only) — read the server verdict.
     if (ARLogBuyProduct() && ARIsStoreClient()) ARInstallBuyObserver();
@@ -2272,6 +2363,7 @@ static void ARInstallHooks(void) {
     // (AMSPaymentSheetTask / AMSMescalFairPlay / AMSURLSession load lazily).
     if ((ARPaymentFixLegacy() && !gPaymentSheetHooked) ||
         (ARMescalRelay()      && !gMescalHooked) ||
+        (ARMescalRelay()      && !orig_amsAnisetteHeaders) ||
         (ARLogBuyProduct() && ARIsStoreClient() && !gBuyHooked)) {
         static BOOL imgCbRegistered = NO;
         if (!imgCbRegistered) {
