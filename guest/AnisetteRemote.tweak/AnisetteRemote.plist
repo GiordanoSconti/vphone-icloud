@@ -9,6 +9,7 @@
 			<string>akd</string>
 			<string>accountsd</string>
 			<string>Preferences</string>
+			<string>appstored</string>
 		</array>
 		<key>Frameworks</key>
 		<array>
