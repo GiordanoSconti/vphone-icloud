@@ -13,11 +13,12 @@ Stop and (re)start the in-guest tweak and its host-side bridges, in **legacy** o
 | `bridge.py` (anisette) | host, **:6972** | the mint / anisette headers |
 | `absinthe_http_bridge.py` (NAC) | host, **:6973** | AppleAccount `AAAbsintheContext` NAC ops, relayed to the real phone |
 | `baa_sign_bridge.py` (BAA) | host, **:6974** | phone-SEP BAA signature + cert (**strong only**) |
-| reverse SSH tunnel | host→guest | works around the broken guest→vmnet-gateway TCP; forwards 6972/6973/6974 to the guest's `127.0.0.1` |
+| `mescal_http_bridge.py` (SAP) | host, **:6975** | phone-SEP FairPlay SAP (Mescal) ops, relayed to the real phone (**App Store "Get"/buyProduct only**) |
+| reverse SSH tunnel | host→guest | works around the broken guest→vmnet-gateway TCP; forwards 6972/6973/6974/6975 to the guest's `127.0.0.1` |
 
 The guest is **Frida-free**; the host keeps the Frida link to the phone (as the
 mint already does). Both modes need anisette (6972) and NAC (6973); **strong**
-adds BAA (6974).
+adds BAA (6974); the App Store **download** path adds Mescal/SAP (6975).
 
 ## Prerequisites
 
@@ -39,6 +40,7 @@ pkill -f "ssh.*-R 6972:127.0.0.1:6972" 2>/dev/null
 pkill -f "anisette-vsock-bridge/bridge.py" 2>/dev/null
 pkill -f "absinthe_http_bridge.py"        2>/dev/null
 pkill -f "baa_sign_bridge.py"             2>/dev/null
+pkill -f "mescal_http_bridge.py"          2>/dev/null
 
 # guest: quiesce the tweak (with the bridges down it is inert)
 sshpass -p alpine ssh root@"$GUEST_IP" \
@@ -97,6 +99,62 @@ ATTEST_MODE=strong ./deploy/run_bridge_tunnel.sh "$GUEST_IP"
 > accepting it for the App Store (see FAIRPLAY-DEVICE.md), so legacy is the safe
 > default and strong is experimental.
 
+## 3b. App Store authorization sheet (the "Angel" dialog)
+
+If the App Store authorization/payment sheet never appears, enable the opt-in fix:
+`AMSPaymentSheetTask` is steered off the SPK/`ServicesPaymentAngel` path (which never
+launches the Angel on this guest) onto the AuthKit sheet that the working iCloud dialogs
+use, and its nil presenting-scene getters are filled with the App Store scene. The tweak
+installs this in `appstored` (lazy class, so it also watches image loads).
+
+```bash
+# with the bridges + tunnel already up, add the sheet fix and bounce appstored:
+SHEET_FIX=legacy ./deploy/run_bridge_tunnel.sh "$GUEST_IP"
+```
+
+Or set `paymentSheetFix` = `legacy` in the plist by hand and bounce appstored. Watch for
+`payment sheet fix: legacy — pinned N SPK getter(s)` in the log, then retry the download.
+Turn it off with `SHEET_FIX=off` (default) and bounce appstored.
+
+## 3c. App Store download (Mescal / FairPlay SAP)
+
+The payment-sheet fix (3b) only makes the dialog **appear**. Completing the download
+still needs a FairPlay SAP (Mescal) session the store accepts, which the SEP-less guest
+cannot build — its `fairplayd` `signSapSetup` answers `Error`. The **Mescal relay** forwards
+each `-[AMSMescalFairPlay …]` op (open/exchange/sign/prime/verify/complete) to the real
+phone's FairPlay SEP over HTTP (`mescal_http_bridge.py`), the in-guest equivalent of what
+`fp_sap_bridge.py` did over Frida. One phone SAP session is opened per guest
+`AMSMescalFairPlay` instance; the tweak installs the hooks in `accountsd`/`appstored`
+(lazy class, so it also watches image loads).
+
+The phone process must have an **App Store FairPlay identity** — open the App Store on the
+real phone once so its SEP has a cached SAP certificate. Needs the sheet fix (3b) too.
+
+```bash
+# start the Mescal relay against the phone…
+./deploy/run_mescal_http.sh --phone "$PHONE" --port 6975 >/tmp/mescal.log 2>&1 &
+
+# …then bring the sheet fix + relay up together and bounce appstored/accountsd:
+SHEET_FIX=legacy MESCAL=on ./deploy/run_bridge_tunnel.sh "$GUEST_IP"
+```
+
+Watch for `mescal relay installed: N method(s) on AMSMescalFairPlay` at appstored launch,
+then `mescal open type=… -> phone session N` and `mescal exchange/sign … -> out=… B` as the
+download proceeds. Turn it off with `MESCAL=off` (default) and bounce appstored.
+
+`MESCAL=on` also enables the **buyProduct observer** (`logBuyProduct`), installed in the
+store clients only (appstored/itunesstored). After the SAP handshake it logs the server's
+verdict: `BUY request -> …/buyProduct…` then `BUY [...] AMSURLResponse status=NNN … body=…`
+with the telltale keys (`dialog`, `failureType`, `customerMessage`, `songList`,
+`download-queue-item-count`). That line is how you tell whether the store accepted the
+SAP+BAA or is asking for more (password auth / `afds` / the redfin volume path). It's
+observe-only; set `logBuyProduct` false to silence it.
+
+> Strong vs legacy attestation (3/4) and the Mescal relay are independent: the relay is
+> about the **FairPlay SAP** key, not the AuthKit BAA. The store accepted a phone-SEP BAA
+> for purchases before (FAIRPLAY-DEVICE.md); the SAP session is the remaining phone-only
+> piece of the buyProduct request.
+
 ## 4. Switch modes without rebuilding
 
 The mode is whatever the **tunnel** last wrote to the plist, so just re-run it:
@@ -114,9 +172,9 @@ pkill -f "baa_sign_bridge.py" 2>/dev/null
 ## 5. Verify
 
 ```bash
-# ports reachable from the guest (6974 only matters in strong)
+# ports reachable from the guest (6974 only matters in strong, 6975 only for the Get path)
 sshpass -p alpine ssh root@"$GUEST_IP" \
-  'for p in 6972 6973 6974; do curl -sf -m3 http://127.0.0.1:$p/health >/dev/null && echo "$p OK" || echo "$p —"; done'
+  'for p in 6972 6973 6974 6975; do curl -sf -m3 http://127.0.0.1:$p/health >/dev/null && echo "$p OK" || echo "$p —"; done'
 
 # the config akd actually reads (real RootHide view), then the live log
 sshpass -p alpine ssh root@"$GUEST_IP" 'cat /rootfs/var/mobile/Library/Caches/com.vphone.anisette-remote.plist'
@@ -138,7 +196,7 @@ Expected in the log at Settings launch / sign-in:
   fallback. See TXM-UPDATE.md.
 - **Transport**: the reverse tunnel exists only because the direct guest→vmnet
   gateway (`192.168.64.1`) TCP is broken here; over the tunnel the guest talks to
-  its own `127.0.0.1:6972/6973/6974`. If direct ever works, set `bridgeURL`/
-  `nacBridgeURL`/`baaBridgeURL` to `192.168.64.1:…` and skip the tunnel.
-- The background bridges log to `/tmp/nac.log` and `/tmp/baa.log`; open them in
-  separate windows (no `>`/`&`) to watch live.
+  its own `127.0.0.1:6972/6973/6974/6975`. The plist defaults are `127.0.0.1` for
+  this reason, so `deploy_tweak.sh` no longer clobbers a working config.
+- The background bridges log to `/tmp/nac.log`, `/tmp/baa.log` and `/tmp/mescal.log`;
+  open them in separate windows (no `>`/`&`) to watch live.

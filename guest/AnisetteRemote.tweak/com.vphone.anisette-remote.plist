@@ -2,9 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Direct (vmnet gateway) defaults. If the guest→gateway TCP is broken on
-	     your setup, run deploy/run_bridge_tunnel.sh instead: it rewrites these
-	     to http://127.0.0.1:6972 / :6973 in akd's real view. -->
+	<!-- Reverse-tunnel (loopback) defaults. The guest→vmnet-gateway (192.168.64.1)
+	     TCP path is broken (ENOTCONN/EINVAL, NSURLError -1005), so the bridges are
+	     reached over the reverse SSH tunnel on 127.0.0.1. deploy/run_bridge_tunnel.sh
+	     opens the tunnel and rewrites these into akd's real view; deploy_tweak.sh
+	     copies this file as the default. -->
 	<key>bridgeURL</key>
 	<string>http://127.0.0.1:6972</string>
 	<!-- AppleAccount Absinthe/NAC relay (deploy/absinthe_http_bridge.py). If
@@ -18,13 +20,28 @@
 	     unproven (docs/FAIRPLAY-DEVICE.md); legacy stays the safe default. -->
 	<key>attestationMode</key>
 	<string>legacy</string>
-	<!-- <key>baaBridgeURL</key><string>http://192.168.64.1:6974</string> -->
+	<!-- <key>baaBridgeURL</key><string>http://127.0.0.1:6974</string> -->
 	<!-- App Store authorization/payment sheet ("Angel"). "legacy" routes
 	     AMSPaymentSheetTask off the SPK/ServicesPaymentAngel path (which never
 	     launches the Angel on this guest) onto the AuthKit sheet that works, and
 	     fills the nil presenting scene. Default off; set to "legacy" to try. -->
 	<key>paymentSheetFix</key>
 	<string>off</string>
+	<!-- Mescal / FairPlay SAP relay for the App Store "Get"/buyProduct path. When
+	     true, each -[AMSMescalFairPlay …] SAP op in accountsd/appstored is relayed
+	     to the real phone's FairPlay SEP (deploy/mescal_http_bridge.py) so the store
+	     accepts the SAP session the SEP-less guest cannot build. Default false. The
+	     URL defaults to the bridge host with port 6975; override with mescalBridgeURL.
+	     Requires the payment sheet to appear first (paymentSheetFix=legacy). -->
+	<key>mescalRelay</key>
+	<false/>
+	<!-- <key>mescalBridgeURL</key><string>http://127.0.0.1:6975</string> -->
+	<!-- Observe the buyProduct server reply (HTTP status + parsed body: dialog /
+	     failureType / customerMessage / songList / download-queue-item-count) so
+	     the store's verdict on the Get/download is visible. Store clients only
+	     (appstored/itunesstored); observe-only. Default false. -->
+	<key>logBuyProduct</key>
+	<false/>
 	<!-- Force-disable AKDevice strong device identity / SEP BAA on the guest.
 	     Mint identity is iPhone10,5; guest hardware model is iPhone17,3. -->
 	<key>disableStrongDeviceIdentity</key>

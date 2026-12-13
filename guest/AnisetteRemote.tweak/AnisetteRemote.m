@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,6 +159,23 @@ static BOOL ARStrongAttestation(void) {
     if (!loaded) {
         id m = ARConfigDict()[@"attestationMode"];
         on = [m isKindOfClass:[NSString class]] && [m caseInsensitiveCompare:@"strong"] == NSOrderedSame;
+        loaded = YES;
+    }
+    return on;
+}
+
+// paymentSheetFix: "off" (default) | "legacy". On this guest appstored presents
+// the App Store authorization sheet in-process via SPKPaymentSheet /
+// ServicesPaymentAngel, which never launches the Angel, so the sheet silently
+// never appears. "legacy" pins the SPK-decision getters to NO (steering onto the
+// AuthKit presentation that the working iCloud dialogs use) and fills the nil
+// presenting-scene getters with the App Store's foreground scene.
+static BOOL ARPaymentFixLegacy(void) {
+    static BOOL loaded = NO;
+    static BOOL on = NO;
+    if (!loaded) {
+        id m = ARConfigDict()[@"paymentSheetFix"];
+        on = [m isKindOfClass:[NSString class]] && [m caseInsensitiveCompare:@"legacy"] == NSOrderedSame;
         loaded = YES;
     }
     return on;
@@ -365,6 +383,243 @@ static BOOL ARDisableStrongDI(void) {
         loaded = YES;
     }
     return disable;
+}
+
+#pragma mark - Mescal / FairPlay SAP over HTTP
+
+// The App Store "Get" / buyProduct path needs a FairPlay SAP (Mescal) session
+// the store accepts. The guest's fairplayd has no FairPlay SEP identity, so
+// -[AMSMescalFairPlay exchangeData:/signData:/…] build buffers the store refuses
+// (signSapSetup answers "Error"). The resident Frida bridge (deploy/fp_sap_bridge.py)
+// forwarded each AMSMescalFairPlay operation to the real phone's accountsd, whose
+// SEP does the SAP work. Here we do the same over plain HTTP against
+// deploy/mescal_http_bridge.py, so the guest needs no Frida: one phone SAP session
+// is opened per guest AMSMescalFairPlay instance (at init), and every
+// exchange/sign/prime/verify/complete is relayed to it. Opt-in: mescalRelay pref.
+static BOOL ARMescalRelay(void) {
+    static BOOL loaded = NO, on = NO;
+    if (!loaded) { on = [ARConfigDict()[@"mescalRelay"] boolValue]; loaded = YES; }
+    return on;
+}
+
+// logBuyProduct: observe the buyProduct server reply (HTTP status + parsed body:
+// dialog / failureType / customerMessage / songList / download-queue-item-count)
+// so we can read the store's verdict on the Get/download. Observe-only. Opt-in.
+static BOOL ARLogBuyProduct(void) {
+    static BOOL loaded = NO, on = NO;
+    if (!loaded) { on = [ARConfigDict()[@"logBuyProduct"] boolValue]; loaded = YES; }
+    return on;
+}
+
+// Store-client processes only — the buyProduct observer wraps AMSURLSession
+// completions, which is unsafe in the fragile daemons (accountsd/amsaccountsd/
+// fairplayd), as fp_sap_bridge.py also restricted it.
+static BOOL ARIsStoreClient(void) {
+    const char *n = getprogname() ?: "";
+    return strstr(n, "appstored") || strstr(n, "itunesstored") || strstr(n, "storedownloadd");
+}
+
+// mescalBridgeURL pref, else the anisette host with port 6975.
+static NSString *gMescalBaseURL = nil;
+static NSString *ARMescalBaseURL(void) {
+    if (gMescalBaseURL) return gMescalBaseURL;
+    NSString *url = ARConfigDict()[@"mescalBridgeURL"];
+    if (url.length == 0) {
+        NSURL *b = [NSURL URLWithString:ARBridgeBaseURL()];
+        url = [NSString stringWithFormat:@"%@://%@:6975", b.scheme ?: @"http", b.host ?: @"127.0.0.1"];
+    }
+    gMescalBaseURL = [url copy];
+    return gMescalBaseURL;
+}
+
+static NSError *ARMakeMescalError(NSString *msg) {
+    return [NSError errorWithDomain:@"AnisetteRemoteMescal" code:-1
+                           userInfo:@{NSLocalizedDescriptionKey: msg ?: @"mescal"}];
+}
+
+// Guest AMSMescalFairPlay pointer -> phone-side SAP session id (from /v1/mescal/open).
+static NSMutableDictionary<NSNumber *, NSNumber *> *gMescalMap = nil;
+static pthread_mutex_t gMescalLock = PTHREAD_MUTEX_INITIALIZER;
+
+static NSInteger ARMescalSidForExisting(id obj) {
+    uintptr_t key = (uintptr_t)obj;
+    pthread_mutex_lock(&gMescalLock);
+    NSNumber *v = gMescalMap ? gMescalMap[@(key)] : nil;
+    pthread_mutex_unlock(&gMescalLock);
+    return v ? v.integerValue : -1;
+}
+
+// Open a phone SAP session for this guest object and remember the mapping.
+static NSInteger ARMescalOpen(id obj, long mtype) {
+    NSDictionary *h = @{ @"X-Mescal-Type": [@(mtype) stringValue] };
+    NSInteger status = -1;
+    NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/mescal/open"],
+                              h, nil, &status);
+    if (status != 200 || !resp) { ar_log(@"mescal open failed status=%ld", (long)status); return -1; }
+    id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+    if (![j isKindOfClass:[NSDictionary class]] || ![j[@"ok"] boolValue]) {
+        ar_log(@"mescal open rejected: %@", ARDescribeObj(j)); return -1;
+    }
+    NSNumber *sid = j[@"id"];
+    if (![sid isKindOfClass:[NSNumber class]]) { ar_log(@"mescal open: bad id"); return -1; }
+    uintptr_t key = (uintptr_t)obj;
+    pthread_mutex_lock(&gMescalLock);
+    if (!gMescalMap) gMescalMap = [NSMutableDictionary new];
+    gMescalMap[@(key)] = sid;
+    pthread_mutex_unlock(&gMescalLock);
+    ar_log(@"mescal open type=%ld -> phone session %@ (obj %p)", mtype, sid, obj);
+    return sid.integerValue;
+}
+
+// init hooks. AMSMescalFairPlay init is init-family (+1 return); under ARC we
+// pass the raw pointer straight through (void* IMP) so no retain/release is
+// inserted around the ownership-transferring result.
+static void *(*orig_mescalInit2)(id, SEL, long, NSError **) = NULL;       // initWithMescalType:error:
+static void *(*orig_mescalInit3)(id, SEL, long, id, NSError **) = NULL;   // initWithMescalType:logKey:error:
+
+static void *hooked_mescalInit2(id self, SEL _cmd, long mtype, NSError **err) {
+    void *r = orig_mescalInit2 ? orig_mescalInit2(self, _cmd, mtype, err) : NULL;
+    if (r) { @try { __unsafe_unretained id obj = (__bridge id)r;
+                    if (ARMescalSidForExisting(obj) < 0) ARMescalOpen(obj, mtype);
+             } @catch (__unused NSException *e) {} }
+    return r;
+}
+static void *hooked_mescalInit3(id self, SEL _cmd, long mtype, id logKey, NSError **err) {
+    void *r = orig_mescalInit3 ? orig_mescalInit3(self, _cmd, mtype, logKey, err) : NULL;
+    if (r) { @try { __unsafe_unretained id obj = (__bridge id)r;
+                    if (ARMescalSidForExisting(obj) < 0) ARMescalOpen(obj, mtype);
+             } @catch (__unused NSException *e) {} }
+    return r;
+}
+
+// data ops: exchangeData:error: / signData:error: / primingSignatureForData:error:
+// One generic IMP; the op name + original IMP are looked up by selector.
+#define AR_MESCAL_MAX 4
+static SEL gMescalSel[AR_MESCAL_MAX];
+static const char *gMescalOp[AR_MESCAL_MAX];
+static IMP gMescalOrig[AR_MESCAL_MAX];
+static int gMescalCount = 0;
+static IMP ARMescalOrigAndOp(SEL sel, const char **op) {
+    for (int i = 0; i < gMescalCount; i++)
+        if (gMescalSel[i] == sel) { if (op) *op = gMescalOp[i]; return gMescalOrig[i]; }
+    if (op) *op = NULL;
+    return NULL;
+}
+
+static id hooked_mescal_data(id self, SEL _cmd, id arg, NSError **err) {
+    const char *op = NULL;
+    IMP orig = ARMescalOrigAndOp(_cmd, &op);
+    @try {
+        NSInteger sid = ARMescalSidForExisting(self);
+        if (sid >= 0 && op && [arg isKindOfClass:[NSData class]]) {
+            NSDictionary *h = @{ @"X-Mescal-Sid": [@(sid) stringValue] };
+            NSString *url = [ARMescalBaseURL() stringByAppendingFormat:@"/v1/mescal/%s", op];
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost(url, h, arg, &status);
+            if (status == 200) {
+                ar_log(@"mescal %s in=%lu B -> out=%lu B", op,
+                       (unsigned long)[(NSData *)arg length], (unsigned long)resp.length);
+                return resp ?: [NSData data];     // empty is legitimate on the last leg
+            }
+            ar_log(@"mescal %s FAILED status=%ld", op, (long)status);
+            if (err) *err = ARMakeMescalError(@"mescal data op failed");
+            return nil;   // session is mapped: do not fall back to the local (refused) SEP
+        }
+    } @catch (__unused NSException *e) {}
+    return orig ? ((id (*)(id, SEL, id, NSError **))orig)(self, _cmd, arg, err) : nil;
+}
+
+static BOOL (*orig_mescalVerify)(id, SEL, id, id, NSError **) = NULL;
+static BOOL hooked_mescalVerify(id self, SEL _cmd, id sig, id data, NSError **err) {
+    @try {
+        NSInteger sid = ARMescalSidForExisting(self);
+        if (sid >= 0 && [sig isKindOfClass:[NSData class]]) {
+            NSString *sigB64 = [(NSData *)sig base64EncodedStringWithOptions:0];
+            NSData *body = [data isKindOfClass:[NSData class]] ? data : [NSData data];
+            NSDictionary *h = @{ @"X-Mescal-Sid": [@(sid) stringValue], @"X-Mescal-Sig": sigB64 ?: @"" };
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/mescal/verify"],
+                                      h, body, &status);
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    BOOL ok = [j[@"ok"] boolValue];
+                    ar_log(@"mescal verify sig=%lu data=%lu -> %d",
+                           (unsigned long)[(NSData *)sig length], (unsigned long)body.length, (int)ok);
+                    return ok;
+                }
+            }
+            if (err) *err = ARMakeMescalError(@"mescal verify failed");
+            return NO;
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_mescalVerify ? orig_mescalVerify(self, _cmd, sig, data, err) : NO;
+}
+
+static BOOL (*orig_mescalVerifyPrime)(id, SEL, id, NSError **) = NULL;
+static BOOL hooked_mescalVerifyPrime(id self, SEL _cmd, id sig, NSError **err) {
+    @try {
+        NSInteger sid = ARMescalSidForExisting(self);
+        if (sid >= 0 && [sig isKindOfClass:[NSData class]]) {
+            NSDictionary *h = @{ @"X-Mescal-Sid": [@(sid) stringValue] };
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/mescal/verifyPrime"],
+                                      h, sig, &status);
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    BOOL ok = [j[@"ok"] boolValue];
+                    ar_log(@"mescal verifyPrime sig=%lu -> %d", (unsigned long)[(NSData *)sig length], (int)ok);
+                    return ok;
+                }
+            }
+            if (err) *err = ARMakeMescalError(@"mescal verifyPrime failed");
+            return NO;
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_mescalVerifyPrime ? orig_mescalVerifyPrime(self, _cmd, sig, err) : NO;
+}
+
+static BOOL (*orig_mescalIsComplete)(id, SEL) = NULL;
+static BOOL hooked_mescalIsComplete(id self, SEL _cmd) {
+    @try {
+        NSInteger sid = ARMescalSidForExisting(self);
+        if (sid >= 0) {
+            NSDictionary *h = @{ @"X-Mescal-Sid": [@(sid) stringValue] };
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/mescal/complete"],
+                                      h, nil, &status);
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    BOOL c = [j[@"complete"] boolValue];
+                    ar_log(@"mescal isComplete -> %d", (int)c);
+                    return c;
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_mescalIsComplete ? orig_mescalIsComplete(self, _cmd) : NO;
+}
+
+// dealloc: drop the phone session. __unsafe_unretained self so ARC never
+// retains/releases an object that is being deallocated.
+static void (*orig_mescalDealloc)(id, SEL) = NULL;
+static void hooked_mescalDealloc(__unsafe_unretained id self, SEL _cmd) {
+    @try {
+        uintptr_t key = (uintptr_t)self;
+        NSNumber *v = nil;
+        pthread_mutex_lock(&gMescalLock);
+        if (gMescalMap) { v = gMescalMap[@(key)]; if (v) [gMescalMap removeObjectForKey:@(key)]; }
+        pthread_mutex_unlock(&gMescalLock);
+        if (v) {
+            NSDictionary *h = @{ @"X-Mescal-Sid": [v stringValue] };
+            NSInteger status = -1;
+            ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/mescal/teardown"], h, nil, &status);
+            ar_log(@"mescal teardown phone session %@", v);
+        }
+    } @catch (__unused NSException *e) {}
+    if (orig_mescalDealloc) orig_mescalDealloc(self, _cmd);
 }
 
 // Hook the asynchronous AuthKit completion methods on the controller / signing
@@ -1349,6 +1604,247 @@ static void hooked_baaEncodeWithCoder(id self, SEL _cmd, id coder) {
     if (orig_baaEncodeWithCoder) orig_baaEncodeWithCoder(self, _cmd, coder);
 }
 
+#pragma mark - App Store payment sheet (Angel) fix
+
+// Pin -[AMSPaymentSheetTask _computeShouldUseSPKPaymentSheet] (and siblings) to NO:
+// steer the task off the SPK/ServicesPaymentAngel path (which never launches the
+// Angel on this guest) onto the legacy AuthKit sheet that iCloud dialogs use.
+static BOOL hooked_spkDecisionNO(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+// Fill the nil presenting-scene getters so AMS has a UIScene to host the sheet on.
+static NSString *(*orig_presentingSceneIdentifier)(id, SEL) = NULL;
+static NSString *(*orig_presentingSceneBundleIdentifier)(id, SEL) = NULL;
+static NSString *hooked_presentingSceneIdentifier(id self, SEL _cmd) {
+    NSString *v = orig_presentingSceneIdentifier ? orig_presentingSceneIdentifier(self, _cmd) : nil;
+    if (v.length) return v;
+    ar_log(@"payment sheet: presentingSceneIdentifier nil → App Store default scene");
+    return @"sceneID:com.apple.AppStore-default";
+}
+static NSString *hooked_presentingSceneBundleIdentifier(id self, SEL _cmd) {
+    NSString *v = orig_presentingSceneBundleIdentifier ? orig_presentingSceneBundleIdentifier(self, _cmd) : nil;
+    if (v.length) return v;
+    return @"com.apple.AppStore";
+}
+
+static BOOL gPaymentSheetHooked = NO;
+static void ARInstallPaymentSheetFix(void) {
+    if (gPaymentSheetHooked) return;
+    Class ps = NSClassFromString(@"AMSPaymentSheetTask");
+    if (!ps) return;                       // AppleMediaServices not loaded yet
+    gPaymentSheetHooked = YES;
+
+    int pinned = 0;
+    const char *decision[] = { "_computeShouldUseSPKPaymentSheet", "usingSPKPaymentSheet",
+                               "_shouldUseSPKPaymentSheet", "shouldUseSPKPaymentSheet" };
+    for (int i = 0; i < 4; i++) {
+        SEL sl = sel_registerName(decision[i]);
+        if ([ps instancesRespondToSelector:sl]) {
+            IMP prev = NULL;
+            if (ARReplaceInstanceMethod(ps, sl, (IMP)hooked_spkDecisionNO, &prev)) pinned++;
+        }
+    }
+    if ([ps instancesRespondToSelector:@selector(presentingSceneIdentifier)])
+        ARReplaceInstanceMethod(ps, @selector(presentingSceneIdentifier),
+                                (IMP)hooked_presentingSceneIdentifier,
+                                (IMP *)&orig_presentingSceneIdentifier);
+    if ([ps instancesRespondToSelector:@selector(presentingSceneBundleIdentifier)])
+        ARReplaceInstanceMethod(ps, @selector(presentingSceneBundleIdentifier),
+                                (IMP)hooked_presentingSceneBundleIdentifier,
+                                (IMP *)&orig_presentingSceneBundleIdentifier);
+    ar_log(@"payment sheet fix: legacy — pinned %d SPK getter(s) + scene nil-fill on AMSPaymentSheetTask", pinned);
+}
+
+// Install the Mescal (FairPlay SAP) relay on AMSMescalFairPlay. Like the payment
+// sheet, the class loads lazily in accountsd/appstored, so this is retried from
+// the image-load callback until it succeeds. Opt-in via mescalRelay.
+static BOOL gMescalHooked = NO;
+static void ARInstallMescalRelay(void) {
+    if (gMescalHooked) return;
+    Class mc = NSClassFromString(@"AMSMescalFairPlay");
+    if (!mc) return;                       // AppleMediaServices not loaded yet
+    gMescalHooked = YES;
+
+    int n = 0;
+    if ([mc instancesRespondToSelector:NSSelectorFromString(@"initWithMescalType:error:")] &&
+        ARReplaceInstanceMethod(mc, NSSelectorFromString(@"initWithMescalType:error:"),
+                                (IMP)hooked_mescalInit2, (IMP *)&orig_mescalInit2)) n++;
+    if ([mc instancesRespondToSelector:NSSelectorFromString(@"initWithMescalType:logKey:error:")] &&
+        ARReplaceInstanceMethod(mc, NSSelectorFromString(@"initWithMescalType:logKey:error:"),
+                                (IMP)hooked_mescalInit3, (IMP *)&orig_mescalInit3)) n++;
+
+    const char *dsel[] = { "exchangeData:error:", "signData:error:", "primingSignatureForData:error:" };
+    const char *dop[]  = { "exchange", "sign", "prime" };
+    for (int i = 0; i < 3 && gMescalCount < AR_MESCAL_MAX; i++) {
+        SEL s = sel_registerName(dsel[i]);
+        if (![mc instancesRespondToSelector:s]) continue;
+        int idx = gMescalCount;
+        gMescalSel[idx] = s; gMescalOp[idx] = dop[i];
+        if (ARReplaceInstanceMethod(mc, s, (IMP)hooked_mescal_data, &gMescalOrig[idx])) { gMescalCount++; n++; }
+    }
+
+    if ([mc instancesRespondToSelector:NSSelectorFromString(@"verifySignature:forData:error:")] &&
+        ARReplaceInstanceMethod(mc, NSSelectorFromString(@"verifySignature:forData:error:"),
+                                (IMP)hooked_mescalVerify, (IMP *)&orig_mescalVerify)) n++;
+    if ([mc instancesRespondToSelector:NSSelectorFromString(@"verifyPrimeSignature:error:")] &&
+        ARReplaceInstanceMethod(mc, NSSelectorFromString(@"verifyPrimeSignature:error:"),
+                                (IMP)hooked_mescalVerifyPrime, (IMP *)&orig_mescalVerifyPrime)) n++;
+    if ([mc instancesRespondToSelector:NSSelectorFromString(@"isComplete")] &&
+        ARReplaceInstanceMethod(mc, NSSelectorFromString(@"isComplete"),
+                                (IMP)hooked_mescalIsComplete, (IMP *)&orig_mescalIsComplete)) n++;
+
+    // dealloc: only if AMSMescalFairPlay owns it directly — never swap a
+    // superclass's dealloc (that would affect every instance of that class).
+    {
+        unsigned int mn = 0; Method *ml = class_copyMethodList(mc, &mn);
+        SEL dsl = NSSelectorFromString(@"dealloc");
+        BOOL owns = NO;
+        for (unsigned int i = 0; i < mn; i++) if (method_getName(ml[i]) == dsl) { owns = YES; break; }
+        if (ml) free(ml);
+        if (owns && ARReplaceInstanceMethod(mc, dsl, (IMP)hooked_mescalDealloc, (IMP *)&orig_mescalDealloc)) n++;
+    }
+
+    if (n == 0) { gMescalHooked = NO; return; }   // nothing hooked yet; allow retry
+    ar_log(@"mescal relay installed: %d method(s) on AMSMescalFairPlay via %@", n, ARMescalBaseURL());
+}
+
+#pragma mark - buyProduct response observer
+
+// URL (absoluteString) of an NSURLRequest, an AMS request wrapper, or an NSURL.
+static NSString *ARRequestURL(id req) {
+    @try {
+        if (!req) return nil;
+        if ([req respondsToSelector:@selector(URL)]) {
+            id u = ((id (*)(id, SEL))objc_msgSend)(req, @selector(URL));
+            if ([u isKindOfClass:[NSURL class]]) return [(NSURL *)u absoluteString];
+            if ([u respondsToSelector:@selector(absoluteString)])
+                return ((id (*)(id, SEL))objc_msgSend)(u, @selector(absoluteString));
+        }
+        SEL reqSel = NSSelectorFromString(@"request");
+        if ([req respondsToSelector:reqSel]) {
+            id r = ((id (*)(id, SEL))objc_msgSend)(req, reqSel);
+            if (r && r != req) { NSString *s = ARRequestURL(r); if (s) return s; }
+        }
+        if ([req respondsToSelector:@selector(absoluteString)])
+            return ((id (*)(id, SEL))objc_msgSend)(req, @selector(absoluteString));
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// Log the buyProduct reply off an AMSURLResponse: HTTP status + URL, parsed body
+// (the telltale keys dialog/failureType/customerMessage/songList/…), and the
+// error read FROM the response object (never the block's ambiguous err arg).
+static void ARDumpAMSResponse(id resp, const char *where) {
+    @try {
+        if (!resp) { ar_log(@"BUY [%s] nil response", where ?: ""); return; }
+        long status = -1; NSString *url = nil;
+        SEL httpSel = NSSelectorFromString(@"HTTPResponse");
+        if ([resp respondsToSelector:httpSel]) {
+            id h = ((id (*)(id, SEL))objc_msgSend)(resp, httpSel);
+            if (h) {
+                if ([h respondsToSelector:@selector(statusCode)])
+                    status = (long)((NSInteger (*)(id, SEL))objc_msgSend)(h, @selector(statusCode));
+                if ([h respondsToSelector:@selector(URL)]) {
+                    id u = ((id (*)(id, SEL))objc_msgSend)(h, @selector(URL));
+                    if ([u isKindOfClass:[NSURL class]]) url = [(NSURL *)u absoluteString];
+                }
+            }
+        }
+        id body = nil;
+        for (NSString *g in @[@"responseBodyObject", @"responseDictionary", @"responseBodyJSON",
+                              @"bodyObject", @"responseObject"]) {
+            SEL s = NSSelectorFromString(g);
+            if ([resp respondsToSelector:s]) {
+                id o = ((id (*)(id, SEL))objc_msgSend)(resp, s);
+                if (o) { body = o; break; }
+            }
+        }
+        NSString *bodyStr = nil;
+        if (body) {
+            NSString *d = [body description];
+            bodyStr = d.length > 1800 ? [d substringToIndex:1800] : d;
+        }
+        NSString *errStr = nil;
+        if ([resp respondsToSelector:@selector(error)]) {
+            id e = ((id (*)(id, SEL))objc_msgSend)(resp, @selector(error));
+            if (e) errStr = ARDescribeObj(e);
+        }
+        ar_log(@"BUY [%s] %@ status=%ld url=%@%@%@", where ?: "",
+               NSStringFromClass([resp class]), status, url ?: @"",
+               errStr ? [@" err=" stringByAppendingString:errStr] : @"",
+               bodyStr ? [@" body=" stringByAppendingString:bodyStr] : @"");
+    } @catch (__unused NSException *e) {}
+}
+
+// One generic IMP over the AMSURLSession perform*/send*/…:completion: methods.
+#define AR_BUY_MAX 8
+static SEL gBuySel[AR_BUY_MAX];
+static IMP gBuyOrig[AR_BUY_MAX];
+static int gBuyCount = 0;
+static IMP ARBuyOrig(SEL sel) {
+    for (int i = 0; i < gBuyCount; i++) if (gBuySel[i] == sel) return gBuyOrig[i];
+    return NULL;
+}
+
+static id hooked_amsPerform(id self, SEL _cmd, id request, id completion) {
+    IMP orig = ARBuyOrig(_cmd);
+    id newCompletion = completion;
+    @try {
+        if (completion) {
+            NSString *u = ARRequestURL(request);
+            if (u && ([u rangeOfString:@"buyProduct"].location != NSNotFound ||
+                      [u rangeOfString:@"MZBuy.woa"].location != NSNotFound ||
+                      [u rangeOfString:@"MZFinance.woa"].location != NSNotFound)) {
+                ar_log(@"BUY request -> %@", u);
+                id origCompletion = completion;
+                NSString *ucap = [u copy];
+                // 2-slot block: we only READ resp (error comes off resp), and pass
+                // the ambiguous 2nd slot straight through without dereferencing it.
+                newCompletion = [^(id resp, id maybeErr) {
+                    @try { ARDumpAMSResponse(resp, [ucap UTF8String]); } @catch (__unused NSException *ex) {}
+                    ARCallBlockObjErr(origCompletion, resp, maybeErr);
+                } copy];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return orig ? ((id (*)(id, SEL, id, id))orig)(self, _cmd, request, newCompletion) : nil;
+}
+
+static BOOL gBuyHooked = NO;
+static void ARInstallBuyObserver(void) {
+    if (gBuyHooked) return;
+    if (!ARIsStoreClient()) { gBuyHooked = YES; return; }   // only store clients; don't retry
+    Class sc = NSClassFromString(@"AMSURLSession");
+    if (!sc) return;                        // AppleMediaServices not loaded yet
+    gBuyHooked = YES;
+    unsigned int n = 0; Method *ms = class_copyMethodList(sc, &n); int hooked = 0;
+    for (unsigned int i = 0; i < n && gBuyCount < AR_BUY_MAX; i++) {
+        SEL s = method_getName(ms[i]); const char *nm = sel_getName(s);
+        if (!(strncmp(nm, "performRequest", 14) == 0 || strncmp(nm, "sendRequest", 11) == 0 ||
+              strncmp(nm, "resumeRequest", 13) == 0 || strncmp(nm, "enqueueRequest", 14) == 0)) continue;
+        size_t L = strlen(nm);
+        if (L < 11 || strcmp(nm + L - 11, "completion:") != 0) continue;
+        if (method_getNumberOfArguments(ms[i]) != 4) continue;   // self,_cmd,request,completion
+        int idx = gBuyCount; gBuySel[idx] = s;
+        if (ARReplaceInstanceMethod(sc, s, (IMP)hooked_amsPerform, &gBuyOrig[idx])) { gBuyCount++; hooked++; }
+    }
+    if (ms) free(ms);
+    if (hooked == 0) { gBuyHooked = NO; return; }   // AMSURLSession present but no 2-arg completion method yet
+    ar_log(@"buyProduct observer installed: %d AMSURLSession method(s)", hooked);
+}
+
+// AMSPaymentSheetTask / AMSMescalFairPlay (AppleMediaServices) load lazily in
+// appstored/accountsd; retry each enabled install when a new image is added,
+// until it succeeds. Registered only when at least one fix is enabled.
+static void ARImageLoadCb(const struct mach_header *mh, intptr_t slide) {
+    (void)mh; (void)slide;
+    if (ARPaymentFixLegacy() && !gPaymentSheetHooked) ARInstallPaymentSheetFix();
+    if (ARMescalRelay()      && !gMescalHooked)       ARInstallMescalRelay();
+    if (ARLogBuyProduct() && ARIsStoreClient() && !gBuyHooked) ARInstallBuyObserver();
+}
+
 #pragma mark - Install
 
 static void ARInstallHooks(void) {
@@ -1597,6 +2093,29 @@ static void ARInstallHooks(void) {
     if (diWrap) {
         ARReplaceInstanceMethod(diWrap, NSSelectorFromString(@"createBAASignatureForDataFields:completion:"),
                                 (IMP)hooked_createBAASignature, (IMP *)&orig_createBAASignature);
+    }
+
+    // App Store authorization-sheet (Angel) fix, opt-in. Install now if the class
+    // is already present, and watch image loads for appstored's lazy load of it.
+    if (ARPaymentFixLegacy()) ARInstallPaymentSheetFix();
+
+    // Mescal (FairPlay SAP) relay for the App Store "Get"/buyProduct path.
+    if (ARMescalRelay()) ARInstallMescalRelay();
+
+    // buyProduct response observer (store clients only) — read the server verdict.
+    if (ARLogBuyProduct() && ARIsStoreClient()) ARInstallBuyObserver();
+
+    // Watch image loads once if any AMS feature is enabled but not yet installed
+    // (AMSPaymentSheetTask / AMSMescalFairPlay / AMSURLSession load lazily).
+    if ((ARPaymentFixLegacy() && !gPaymentSheetHooked) ||
+        (ARMescalRelay()      && !gMescalHooked) ||
+        (ARLogBuyProduct() && ARIsStoreClient() && !gBuyHooked)) {
+        static BOOL imgCbRegistered = NO;
+        if (!imgCbRegistered) {
+            _dyld_register_func_for_add_image(ARImageLoadCb);
+            imgCbRegistered = YES;
+            ar_log(@"watching image loads for lazy AMS classes (payment sheet / mescal relay)");
+        }
     }
 
     if (ARIsHeavyProcess()) {
