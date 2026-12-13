@@ -2,8 +2,15 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- Direct (vmnet gateway) defaults. If the guest→gateway TCP is broken on
+	     your setup, run deploy/run_bridge_tunnel.sh instead: it rewrites these
+	     to http://127.0.0.1:6972 / :6973 in akd's real view. -->
 	<key>bridgeURL</key>
 	<string>http://192.168.64.1:6972</string>
+	<!-- AppleAccount Absinthe/NAC relay (deploy/absinthe_http_bridge.py). If
+	     absent the tweak derives it from bridgeURL with port 6973. -->
+	<key>nacBridgeURL</key>
+	<string>http://192.168.64.1:6973</string>
 	<!-- Force-disable AKDevice strong device identity / SEP BAA on the guest.
 	     Mint identity is iPhone10,5; guest hardware model is iPhone17,3. -->
 	<key>disableStrongDeviceIdentity</key>

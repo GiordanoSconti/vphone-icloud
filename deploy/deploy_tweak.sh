@@ -32,9 +32,10 @@ echo "[deploy] target root@$GUEST_IP:$SSH_PORT"
   "$TWEAK_DIR/AnisetteRemote.plist" \
   "root@$GUEST_IP:$REMOTE_DL/"
 
+# Config goes to a temp path, then into akd's REAL view (see the bash block).
 "${SCP[@]}" \
   "$TWEAK_DIR/com.vphone.anisette-remote.plist" \
-  "root@$GUEST_IP:$REMOTE_PREF/"
+  "root@$GUEST_IP:/tmp/com.vphone.anisette-remote.plist"
 
 # ldid ad-hoc if available on guest; else rely on JB amfi patches.
 "${SSH[@]}" "root@$GUEST_IP" "bash -s" <<'EOF'
@@ -45,13 +46,21 @@ if command -v ldid >/dev/null 2>&1; then
 fi
 chmod 755 "$DL/AnisetteRemote.dylib"
 chmod 644 "$DL/AnisetteRemote.plist"
-chmod 644 /Library/Preferences/com.vphone.anisette-remote.plist
-# Bounce akd so hooks load.
-killall akd 2>/dev/null || true
-killall accountsd 2>/dev/null || true
-echo "[deploy] installed; akd bounced"
+# akd / Preferences run in RootHide's REAL view, where the bootstrap copy of
+# /Library/Preferences is invisible. Install the config into the real view via
+# /rootfs (CONFIG_PATH primary + Caches fallback) plus the bootstrap copy.
+for d in /rootfs/Library/Preferences /rootfs/var/mobile/Library/Caches /Library/Preferences /var/mobile/Library/Caches; do
+  mkdir -p "$d" 2>/dev/null || true
+  cp /tmp/com.vphone.anisette-remote.plist "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
+  chmod 644 "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
+done
+rm -f /tmp/com.vphone.anisette-remote.plist 2>/dev/null || true
+# Bounce akd/accountsd so hooks load and the config is re-read.
+launchctl kickstart -k system/com.apple.akd 2>/dev/null || killall akd 2>/dev/null || true
+launchctl kickstart -k system/com.apple.accountsd 2>/dev/null || killall accountsd 2>/dev/null || true
+echo "[deploy] installed; config written to real view; akd bounced"
 ls -la "$DL"/AnisetteRemote*
 EOF
 
-echo "[deploy] done. Check guest log: /tmp/anisette_remote.log"
+echo "[deploy] done. Check guest log: /rootfs/var/mobile/Library/Caches/anisette_remote.log"
 echo "[deploy] Ensure host bridge is up: ./deploy/run_bridge.sh"
