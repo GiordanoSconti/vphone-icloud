@@ -1788,51 +1788,214 @@ static IMP ARBuyOrig(SEL sel) {
     return NULL;
 }
 
+// Wrap a buyProduct completion so the reply is logged, else pass it through
+// unchanged. 2-slot block: we only READ resp (error comes off resp) and pass the
+// ambiguous 2nd slot straight through without dereferencing it.
+static id ARWrapBuyCompletion(id request, id completion) {
+    if (!completion) return completion;
+    @try {
+        NSString *u = ARRequestURL(request);
+        if (u && ([u rangeOfString:@"buyProduct"].location != NSNotFound ||
+                  [u rangeOfString:@"MZBuy.woa"].location != NSNotFound ||
+                  [u rangeOfString:@"MZFinance.woa"].location != NSNotFound)) {
+            ar_log(@"BUY request -> %@", u);
+            id origCompletion = completion;
+            NSString *ucap = [u copy];
+            return [^(id resp, id maybeErr) {
+                @try { ARDumpAMSResponse(resp, [ucap UTF8String]); } @catch (__unused NSException *ex) {}
+                ARCallBlockObjErr(origCompletion, resp, maybeErr);
+            } copy];
+        }
+    } @catch (__unused NSException *e) {}
+    return completion;
+}
+
+// 2-arg form: -[AMSURLSession …Request:completion:] (completion is the last arg).
 static id hooked_amsPerform(id self, SEL _cmd, id request, id completion) {
     IMP orig = ARBuyOrig(_cmd);
-    id newCompletion = completion;
+    id nc = ARWrapBuyCompletion(request, completion);
+    return orig ? ((id (*)(id, SEL, id, id))orig)(self, _cmd, request, nc) : nil;
+}
+
+// 3-arg form: -[AMSURLSession …Request:<mid>:completion:] (e.g. performRequest:
+// requestActions:completion:). The completion is the last arg; mid passes through.
+static id hooked_amsPerform3(id self, SEL _cmd, id request, id mid, id completion) {
+    IMP orig = ARBuyOrig(_cmd);
+    id nc = ARWrapBuyCompletion(request, completion);
+    return orig ? ((id (*)(id, SEL, id, id, id))orig)(self, _cmd, request, mid, nc) : nil;
+}
+
+// HTTP status + URL off an AMSURLResponse (result), via its -HTTPResponse.
+static NSString *ARResponseStatusURL(id resp, long *outStatus) {
+    long status = -1; NSString *url = nil;
     @try {
-        if (completion) {
-            NSString *u = ARRequestURL(request);
-            if (u && ([u rangeOfString:@"buyProduct"].location != NSNotFound ||
-                      [u rangeOfString:@"MZBuy.woa"].location != NSNotFound ||
-                      [u rangeOfString:@"MZFinance.woa"].location != NSNotFound)) {
-                ar_log(@"BUY request -> %@", u);
-                id origCompletion = completion;
-                NSString *ucap = [u copy];
-                // 2-slot block: we only READ resp (error comes off resp), and pass
-                // the ambiguous 2nd slot straight through without dereferencing it.
-                newCompletion = [^(id resp, id maybeErr) {
-                    @try { ARDumpAMSResponse(resp, [ucap UTF8String]); } @catch (__unused NSException *ex) {}
-                    ARCallBlockObjErr(origCompletion, resp, maybeErr);
-                } copy];
+        SEL httpSel = NSSelectorFromString(@"HTTPResponse");
+        if (resp && [resp respondsToSelector:httpSel]) {
+            id h = ((id (*)(id, SEL))objc_msgSend)(resp, httpSel);
+            if (h) {
+                if ([h respondsToSelector:@selector(statusCode)])
+                    status = (long)((NSInteger (*)(id, SEL))objc_msgSend)(h, @selector(statusCode));
+                if ([h respondsToSelector:@selector(URL)]) {
+                    id u = ((id (*)(id, SEL))objc_msgSend)(h, @selector(URL));
+                    if ([u isKindOfClass:[NSURL class]]) url = [(NSURL *)u absoluteString];
+                }
             }
         }
     } @catch (__unused NSException *e) {}
-    return orig ? ((id (*)(id, SEL, id, id))orig)(self, _cmd, request, newCompletion) : nil;
+    if (outStatus) *outStatus = status;
+    return url;
+}
+
+// The internal completion funnel every AMSURLSession task (promise OR completion
+// path) converges on. decodedObject = parsed response body (the buyProduct plist),
+// result = AMSURLResponse (status + URL), error = NSError. Plain method hook, no
+// block/promise wrapping. Observe-only: log the buyProduct verdict, then call orig.
+static IMP orig_amsCompleteTask = NULL;
+static id hooked_amsCompleteTask(id self, SEL _cmd, id taskInfo, id result, id decodedObject, id error) {
+    @try {
+        long status = -1;
+        NSString *url = ARResponseStatusURL(result, &status);
+        if (!url) url = ARRequestURL(taskInfo);
+        NSString *dd = decodedObject ? [decodedObject description] : nil;
+        BOOL urlBuy = url && ([url rangeOfString:@"buyProduct"].location != NSNotFound ||
+                              [url rangeOfString:@"MZBuy.woa"].location != NSNotFound ||
+                              [url rangeOfString:@"MZFinance.woa"].location != NSNotFound);
+        BOOL bodyBuy = dd && ([dd rangeOfString:@"failureType"].location != NSNotFound ||
+                              [dd rangeOfString:@"download-queue"].location != NSNotFound ||
+                              [dd rangeOfString:@"songList"].location != NSNotFound ||
+                              [dd rangeOfString:@"customerMessage"].location != NSNotFound ||
+                              [dd rangeOfString:@"buyProduct"].location != NSNotFound);
+        if (urlBuy || bodyBuy) {
+            NSString *bodyStr = dd ? (dd.length > 1800 ? [dd substringToIndex:1800] : dd) : nil;
+            NSString *errStr = error ? ARDescribeObj(error) : nil;
+            ar_log(@"BUY [complete] status=%ld url=%@%@%@", status, url ?: @"",
+                   errStr ? [@" err=" stringByAppendingString:errStr] : @"",
+                   bodyStr ? [@" body=" stringByAppendingString:bodyStr] : @"");
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_amsCompleteTask
+               ? ((id (*)(id, SEL, id, id, id, id))orig_amsCompleteTask)(self, _cmd, taskInfo, result, decodedObject, error)
+               : nil;
+}
+
+// Invoke a 3-arg block (NSURLSession completion: ^(NSData*,NSURLResponse*,NSError*)).
+static void ARCallBlock3(id block, id a, id b, id c) {
+    void (*fn)(id, id, id, id) = (void (*)(id, id, id, id))ARBlockInvoke(block);
+    if (fn) fn(block, a, b, c);
+}
+
+// Decode a response body: binary/XML plist (buyProduct replies are binary plists),
+// else UTF-8/JSON text. Truncated.
+static NSString *ARDecodeBody(NSData *d) {
+    if (![d isKindOfClass:[NSData class]] || d.length == 0) return nil;
+    @try {
+        id o = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL];
+        if (o) { NSString *s = [o description]; return s.length > 1800 ? [s substringToIndex:1800] : s; }
+        NSString *t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        if (t.length) return t.length > 1800 ? [t substringToIndex:1800] : t;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// Wrap a dataTask completionHandler (^(NSData*,NSURLResponse*,NSError*)) so a
+// buyProduct reply is logged (raw body + HTTP status), else pass through.
+static id ARWrapDataTaskCompletion(id request, id completion) {
+    if (!completion) return completion;
+    @try {
+        NSString *u = ARRequestURL(request);
+        if (u && ([u rangeOfString:@"buyProduct"].location != NSNotFound ||
+                  [u rangeOfString:@"MZBuy.woa"].location != NSNotFound ||
+                  [u rangeOfString:@"MZFinance.woa"].location != NSNotFound)) {
+            ar_log(@"BUY request -> %@", u);
+            id origCompletion = completion; NSString *ucap = [u copy];
+            return [^(NSData *data, NSURLResponse *response, NSError *error) {
+                @try {
+                    long status = -1;
+                    if ([response isKindOfClass:[NSHTTPURLResponse class]])
+                        status = (long)[(NSHTTPURLResponse *)response statusCode];
+                    NSString *body = ARDecodeBody(data);
+                    ar_log(@"BUY [dataTask] status=%ld url=%@%@%@", status, ucap ?: @"",
+                           error ? [@" err=" stringByAppendingString:ARDescribeObj(error)] : @"",
+                           body ? [@" body=" stringByAppendingString:body] : @"");
+                } @catch (__unused NSException *ex) {}
+                ARCallBlock3(origCompletion, (id)data, (id)response, (id)error);
+            } copy];
+        }
+    } @catch (__unused NSException *e) {}
+    return completion;
+}
+
+// dataTaskWithRequest:[signpostID:][activity:]completionHandler: (completion is last).
+static id hooked_amsDataTask4(id self, SEL _cmd, id request, id completion) {
+    IMP o = ARBuyOrig(_cmd); id nc = ARWrapDataTaskCompletion(request, completion);
+    return o ? ((id (*)(id, SEL, id, id))o)(self, _cmd, request, nc) : nil;
+}
+static id hooked_amsDataTask5(id self, SEL _cmd, id request, id mid, id completion) {
+    IMP o = ARBuyOrig(_cmd); id nc = ARWrapDataTaskCompletion(request, completion);
+    return o ? ((id (*)(id, SEL, id, id, id))o)(self, _cmd, request, mid, nc) : nil;
+}
+static id hooked_amsDataTask6(id self, SEL _cmd, id request, id a, id b, id completion) {
+    IMP o = ARBuyOrig(_cmd); id nc = ARWrapDataTaskCompletion(request, completion);
+    return o ? ((id (*)(id, SEL, id, id, id, id))o)(self, _cmd, request, a, b, nc) : nil;
 }
 
 static BOOL gBuyHooked = NO;
+static BOOL gBuyScanned = NO;
 static void ARInstallBuyObserver(void) {
     if (gBuyHooked) return;
     if (!ARIsStoreClient()) { gBuyHooked = YES; return; }   // only store clients; don't retry
     Class sc = NSClassFromString(@"AMSURLSession");
     if (!sc) return;                        // AppleMediaServices not loaded yet
-    gBuyHooked = YES;
-    unsigned int n = 0; Method *ms = class_copyMethodList(sc, &n); int hooked = 0;
+    BOOL firstScan = !gBuyScanned;
+    int hooked = 0;
+
+    // Primary: the completion funnel (this AMS build's request API is promise-based,
+    // so there is no …Request:completion: to wrap; everything funnels here).
+    SEL funnel = NSSelectorFromString(@"_completeTaskWithTaskInfo:result:decodedObject:error:");
+    if (orig_amsCompleteTask) hooked++;
+    else if ([sc instancesRespondToSelector:funnel] &&
+             ARReplaceInstanceMethod(sc, funnel, (IMP)hooked_amsCompleteTask, &orig_amsCompleteTask)) hooked++;
+
+    // Secondary: any explicit …Request:…:completion: method (none on this build;
+    // keeps the completion-wrap path available on other AMS versions).
+    unsigned int n = 0; Method *ms = class_copyMethodList(sc, &n);
     for (unsigned int i = 0; i < n && gBuyCount < AR_BUY_MAX; i++) {
         SEL s = method_getName(ms[i]); const char *nm = sel_getName(s);
+        if (strstr(nm, "completion:") == NULL) continue;
         if (!(strncmp(nm, "performRequest", 14) == 0 || strncmp(nm, "sendRequest", 11) == 0 ||
               strncmp(nm, "resumeRequest", 13) == 0 || strncmp(nm, "enqueueRequest", 14) == 0)) continue;
-        size_t L = strlen(nm);
-        if (L < 11 || strcmp(nm + L - 11, "completion:") != 0) continue;
-        if (method_getNumberOfArguments(ms[i]) != 4) continue;   // self,_cmd,request,completion
+        unsigned int na = method_getNumberOfArguments(ms[i]);
+        IMP imp = na == 4 ? (IMP)hooked_amsPerform : na == 5 ? (IMP)hooked_amsPerform3 : NULL;
+        if (!imp) continue;
         int idx = gBuyCount; gBuySel[idx] = s;
-        if (ARReplaceInstanceMethod(sc, s, (IMP)hooked_amsPerform, &gBuyOrig[idx])) { gBuyCount++; hooked++; }
+        if (ARReplaceInstanceMethod(sc, s, imp, &gBuyOrig[idx])) { gBuyCount++; hooked++; }
+    }
+
+    // Second capture point: dataTaskWithRequest:…:completionHandler: — raw
+    // NSURLSession completion ^(NSData*,NSURLResponse*,NSError*). Exists on this
+    // build; covers the completion-handler path (the funnel covers the promise path).
+    for (unsigned int i = 0; i < n && gBuyCount < AR_BUY_MAX; i++) {
+        SEL s = method_getName(ms[i]); const char *nm = sel_getName(s);
+        if (strncmp(nm, "dataTaskWithRequest", 19) != 0) continue;
+        if (strstr(nm, "completionHandler:") == NULL) continue;
+        unsigned int na = method_getNumberOfArguments(ms[i]);
+        IMP imp = na == 4 ? (IMP)hooked_amsDataTask4 :
+                  na == 5 ? (IMP)hooked_amsDataTask5 :
+                  na == 6 ? (IMP)hooked_amsDataTask6 : NULL;
+        if (!imp) continue;
+        int idx = gBuyCount; gBuySel[idx] = s;
+        if (ARReplaceInstanceMethod(sc, s, imp, &gBuyOrig[idx])) { gBuyCount++; hooked++; }
     }
     if (ms) free(ms);
-    if (hooked == 0) { gBuyHooked = NO; return; }   // AMSURLSession present but no 2-arg completion method yet
-    ar_log(@"buyProduct observer installed: %d AMSURLSession method(s)", hooked);
+
+    if (firstScan) gBuyScanned = YES;
+    if (hooked == 0) {
+        gBuyHooked = NO;                    // retry on next image load
+        if (firstScan) ar_log(@"buyProduct observer: AMSURLSession present but funnel not found yet");
+        return;
+    }
+    gBuyHooked = YES;
+    ar_log(@"buyProduct observer installed (funnel=%@)", orig_amsCompleteTask ? @"yes" : @"no");
 }
 
 // AMSPaymentSheetTask / AMSMescalFairPlay (AppleMediaServices) load lazily in

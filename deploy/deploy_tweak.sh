@@ -47,18 +47,31 @@ fi
 chmod 755 "$DL/AnisetteRemote.dylib"
 chmod 644 "$DL/AnisetteRemote.plist"
 # akd / Preferences run in RootHide's REAL view, where the bootstrap copy of
-# /Library/Preferences is invisible. Install the config into the real view via
+# /Library/Preferences is invisible. The config lives in the real view via
 # /rootfs (CONFIG_PATH primary + Caches fallback) plus the bootstrap copy.
-for d in /rootfs/Library/Preferences /rootfs/var/mobile/Library/Caches /Library/Preferences /var/mobile/Library/Caches; do
-  mkdir -p "$d" 2>/dev/null || true
-  cp /tmp/com.vphone.anisette-remote.plist "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
-  chmod 644 "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
-done
+#
+# PRESERVE an existing config: run_bridge_tunnel.sh writes the live flags
+# (bridgeURL, mescalRelay, paymentSheetFix, logBuyProduct, attestationMode). If we
+# overwrote it here with the repo defaults, every redeploy would silently turn
+# those features back off. So only SEED the defaults when no config exists yet;
+# otherwise keep what the tunnel wrote. (Delete the file, or re-run the tunnel, to
+# change flags.)
+PRIMARY=/rootfs/var/mobile/Library/Caches/com.vphone.anisette-remote.plist
+if [ -f "$PRIMARY" ]; then
+  echo "[deploy] existing config preserved ($PRIMARY) — run run_bridge_tunnel.sh to change flags"
+else
+  echo "[deploy] no config yet; seeding repo defaults"
+  for d in /rootfs/Library/Preferences /rootfs/var/mobile/Library/Caches /Library/Preferences /var/mobile/Library/Caches; do
+    mkdir -p "$d" 2>/dev/null || true
+    cp /tmp/com.vphone.anisette-remote.plist "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
+    chmod 644 "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
+  done
+fi
 rm -f /tmp/com.vphone.anisette-remote.plist 2>/dev/null || true
 # Bounce akd/accountsd so hooks load and the config is re-read.
 launchctl kickstart -k system/com.apple.akd 2>/dev/null || killall akd 2>/dev/null || true
 launchctl kickstart -k system/com.apple.accountsd 2>/dev/null || killall accountsd 2>/dev/null || true
-echo "[deploy] installed; config written to real view; akd bounced"
+echo "[deploy] installed; akd/accountsd bounced (config seeded or preserved per above)"
 ls -la "$DL"/AnisetteRemote*
 EOF
 
