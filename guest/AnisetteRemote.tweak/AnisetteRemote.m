@@ -13,6 +13,7 @@
 #import <objc/message.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #if __has_include(<ptrauth.h>)
@@ -121,6 +122,235 @@ static NSString *ARBridgeBaseURL(void) {
     NSString *bearer = cfg[@"bearer"];
     if (bearer.length) gBearer = [bearer copy];
     return gBridgeURL;
+}
+
+#pragma mark - Absinthe / NAC over HTTP
+
+// AAAbsintheContext's NAC operations are per-call cryptographic challenge /
+// response bound to the real device's keys; the guest cannot compute them.
+// The resident Frida agent proxies each one to the real phone over Frida
+// (deploy/agent-src/absinthe_guest.js + deploy/absinthe_bridge.py). Here we do
+// the same over plain HTTP against deploy/absinthe_http_bridge.py, so the guest
+// needs no Frida. nacBridgeURL pref, else the anisette host with port 6973.
+static NSString *gNacBaseURL = nil;
+static NSString *ARNacBaseURL(void) {
+    if (gNacBaseURL) return gNacBaseURL;
+    NSString *url = ARConfigDict()[@"nacBridgeURL"];
+    if (url.length == 0) {
+        NSURL *b = [NSURL URLWithString:ARBridgeBaseURL()];
+        NSString *host = b.host ?: @"127.0.0.1";
+        url = [NSString stringWithFormat:@"%@://%@:6973", b.scheme ?: @"http", host];
+    }
+    gNacBaseURL = [url copy];
+    return gNacBaseURL;
+}
+
+static NSString *ARDescribeObj(id obj);   // defined below; used by ARInjectPhoneBAA
+
+// attestationMode: "legacy" (default) = classic anisette/Absinthe, force
+// isStrongDeviceIdentitySupported -> NO, no BAA. "strong" = present a genuine
+// SEP-backed BAA, signed by the real phone through deploy/baa_sign_bridge.py.
+// Whether the sign-in server accepts strong is unproven (docs/FAIRPLAY-DEVICE.md),
+// so it is opt-in.
+static BOOL ARStrongAttestation(void) {
+    static BOOL loaded = NO;
+    static BOOL on = NO;
+    if (!loaded) {
+        id m = ARConfigDict()[@"attestationMode"];
+        on = [m isKindOfClass:[NSString class]] && [m caseInsensitiveCompare:@"strong"] == NSOrderedSame;
+        loaded = YES;
+    }
+    return on;
+}
+
+// BAA-sign bridge (the phone SEP). nacBridgeURL-style: baaBridgeURL pref, else
+// the anisette host with port 6974.
+static NSString *gBaaBaseURL = nil;
+static NSString *ARBaaBaseURL(void) {
+    if (gBaaBaseURL) return gBaaBaseURL;
+    NSString *url = ARConfigDict()[@"baaBridgeURL"];
+    if (url.length == 0) {
+        NSURL *b = [NSURL URLWithString:ARBridgeBaseURL()];
+        url = [NSString stringWithFormat:@"%@://%@:6974", b.scheme ?: @"http", b.host ?: @"127.0.0.1"];
+    }
+    gBaaBaseURL = [url copy];
+    return gBaaBaseURL;
+}
+
+static NSError *ARMakeNacError(NSString *msg) {
+    return [NSError errorWithDomain:@"AnisetteRemoteNAC"
+                               code:-1
+                           userInfo:@{NSLocalizedDescriptionKey: msg ?: @"nac"}];
+}
+
+// Synchronous POST; blocks only the calling thread (the NAC ops run off the
+// main thread). Returns the response body and, via outStatus, the HTTP status.
+static NSData *ARHTTPPost(NSString *urlStr, NSDictionary *headers, NSData *body, NSInteger *outStatus) {
+    if (outStatus) *outStatus = -1;
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 60;
+    req.HTTPBody = body ?: [NSData data];
+    [req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+    for (NSString *k in headers) [req setValue:headers[k] forHTTPHeaderField:k];
+    if (gBearer.length)
+        [req setValue:[@"Bearer " stringByAppendingString:gBearer] forHTTPHeaderField:@"Authorization"];
+
+    __block NSData *rbody = nil;
+    __block NSHTTPURLResponse *http = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task =
+        [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                                            rbody = d;
+                                            if ([r isKindOfClass:[NSHTTPURLResponse class]]) http = (NSHTTPURLResponse *)r;
+                                            dispatch_semaphore_signal(sem);
+                                        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)65 * NSEC_PER_SEC));
+    if (outStatus) *outStatus = http ? http.statusCode : -1;
+    return rbody;
+}
+
+// Guest AAAbsintheContext pointer -> phone-side context id (from /v1/nac/new).
+static NSMutableDictionary<NSNumber *, NSNumber *> *gNacCtxMap = nil;
+static pthread_mutex_t gNacLock = PTHREAD_MUTEX_INITIALIZER;
+
+static NSInteger ARNacPhoneCtxFor(id self) {
+    uintptr_t key = (uintptr_t)self;
+    pthread_mutex_lock(&gNacLock);
+    if (!gNacCtxMap) gNacCtxMap = [NSMutableDictionary new];
+    NSNumber *have = gNacCtxMap[@(key)];
+    pthread_mutex_unlock(&gNacLock);
+    if (have) return have.integerValue;
+
+    NSInteger status = -1;
+    NSData *resp = ARHTTPPost([ARNacBaseURL() stringByAppendingString:@"/v1/nac/new"], nil, nil, &status);
+    if (status != 200 || !resp) { ar_log(@"NAC new ctx failed status=%ld", (long)status); return -1; }
+    id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+    NSNumber *ctx = [j isKindOfClass:[NSDictionary class]] ? j[@"ctx"] : nil;
+    if (![ctx isKindOfClass:[NSNumber class]]) { ar_log(@"NAC new ctx: bad json"); return -1; }
+
+    pthread_mutex_lock(&gNacLock);
+    gNacCtxMap[@(key)] = ctx;
+    pthread_mutex_unlock(&gNacLock);
+    ar_log(@"NAC guest ctx %p -> phone ctx %@", self, ctx);
+    return ctx.integerValue;
+}
+
+// data-kind: returns the phone's output NSData (nil on failure, *err set).
+// bool-kind: returns nil, writes the phone's BOOL to *outBool.
+static NSData *ARNacCall(id self, SEL sel, NSData *in, BOOL isBool, BOOL *outBool, NSError **err) {
+    NSInteger ctx = ARNacPhoneCtxFor(self);
+    if (ctx < 0) { if (err) *err = ARMakeNacError(@"no phone context"); return nil; }
+    NSDictionary *h = @{ @"X-NAC-Ctx": [@(ctx) stringValue],
+                         @"X-NAC-Sel": NSStringFromSelector(sel),
+                         @"X-NAC-Kind": isBool ? @"bool" : @"data" };
+    NSInteger status = -1;
+    NSData *resp = ARHTTPPost([ARNacBaseURL() stringByAppendingString:@"/v1/nac/call"], h, in, &status);
+    if (isBool) {
+        if (status == 200 && resp) {
+            id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]]) { if (outBool) *outBool = [j[@"value"] boolValue]; return nil; }
+        }
+        if (outBool) *outBool = NO;
+        if (err) *err = ARMakeNacError(@"nac bool failed");
+        return nil;
+    }
+    if (status == 200 && resp.length) return resp;
+    if (err) *err = ARMakeNacError(@"nac data failed");
+    return nil;
+}
+
+// A small runtime table: the NAC selectors are obfuscated and discovered at
+// install time, so one generic IMP per return kind dispatches on _cmd.
+#define AR_NAC_MAX 8
+static SEL gNacSel[AR_NAC_MAX];
+static IMP gNacOrig[AR_NAC_MAX];
+static int gNacCount = 0;
+static IMP ARNacOrigFor(SEL sel) {
+    for (int i = 0; i < gNacCount; i++) if (gNacSel[i] == sel) return gNacOrig[i];
+    return NULL;
+}
+
+static id hooked_nac_data(id self, SEL _cmd, id arg, NSError **err) {
+    @try {
+        if ([arg isKindOfClass:[NSData class]]) {
+            NSData *out = ARNacCall(self, _cmd, arg, NO, NULL, err);
+            if (out) {
+                ar_log(@"NAC %@ in=%lu B -> out=%lu B", NSStringFromSelector(_cmd),
+                       (unsigned long)[(NSData *)arg length], (unsigned long)out.length);
+                return out;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    IMP o = ARNacOrigFor(_cmd);
+    return o ? ((id (*)(id, SEL, id, NSError **))o)(self, _cmd, arg, err) : nil;
+}
+
+static BOOL hooked_nac_bool(id self, SEL _cmd, id arg, NSError **err) {
+    @try {
+        if ([arg isKindOfClass:[NSData class]]) {
+            BOOL v = NO;
+            NSError *e2 = nil;
+            ARNacCall(self, _cmd, arg, YES, &v, &e2);
+            if (!e2) {
+                ar_log(@"NAC %@ (bool) -> %d", NSStringFromSelector(_cmd), (int)v);
+                return v;
+            }
+            if (err) *err = e2;
+        }
+    } @catch (__unused NSException *e) {}
+    IMP o = ARNacOrigFor(_cmd);
+    return o ? ((BOOL (*)(id, SEL, id, NSError **))o)(self, _cmd, arg, err) : NO;
+}
+
+// Strong attestation: read the live _signingDataHash from the AKAttestationRequestData,
+// have the phone SEP sign it (POST /v1/baa/sign), and set baaSignature/baaCert on the
+// AKBAAAttestationData the builder returned, so the request carries a genuine Apple
+// Basic Attestation. Mirrors deploy/fp_sap_bridge.py's buyProduct injection.
+static BOOL ARInjectPhoneBAA(id attestation, id reqData) {
+    @try {
+        if (!attestation || !reqData) return NO;
+        SEL setSig = sel_registerName("setBaaSignature:");
+        if (![attestation respondsToSelector:setSig]) return NO;
+        @try {
+            if ([attestation respondsToSelector:@selector(baaSignature)] &&
+                [attestation valueForKey:@"baaSignature"]) { ar_log(@"BAA inject: already set, skip"); return NO; }
+        } @catch (__unused NSException *e) {}
+
+        Ivar iv = class_getInstanceVariable(object_getClass(reqData), "_signingDataHash");
+        if (!iv) {
+            Class c = NSClassFromString(@"AKAttestationRequestData");
+            if (c) iv = class_getInstanceVariable(c, "_signingDataHash");
+        }
+        if (!iv) { ar_log(@"BAA inject: no _signingDataHash ivar on %@", ARDescribeObj(reqData)); return NO; }
+        id hashData = object_getIvar(reqData, iv);
+        if (![hashData isKindOfClass:[NSData class]] || [(NSData *)hashData length] == 0) {
+            ar_log(@"BAA inject: no signing hash"); return NO;
+        }
+
+        NSInteger status = -1;
+        NSData *resp = ARHTTPPost([ARBaaBaseURL() stringByAppendingString:@"/v1/baa/sign"],
+                                  nil, hashData, &status);
+        if (status != 200 || !resp) { ar_log(@"BAA inject: sign failed status=%ld", (long)status); return NO; }
+        id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+        if (![j isKindOfClass:[NSDictionary class]] || ![j[@"ok"] boolValue]) {
+            ar_log(@"BAA inject: bridge error %@", ARDescribeObj(j)); return NO;
+        }
+        NSString *sig = j[@"sig"], *cert = j[@"cert"];
+        if (![sig isKindOfClass:[NSString class]] || sig.length == 0) { ar_log(@"BAA inject: no signature"); return NO; }
+        // Both fields are consumed as NSString (the serializer sends -characterAtIndex:).
+        ((void (*)(id, SEL, id))objc_msgSend)(attestation, setSig, sig);
+        SEL setCert = sel_registerName("setBaaCert:");
+        if ([cert isKindOfClass:[NSString class]] && cert.length && [attestation respondsToSelector:setCert])
+            ((void (*)(id, SEL, id))objc_msgSend)(attestation, setCert, cert);
+        ar_log(@"BAA inject: set baaSignature(%lu)+baaCert(%lu) from phone SEP",
+               (unsigned long)sig.length, (unsigned long)(cert.length));
+        return YES;
+    } @catch (__unused NSException *e) { ar_log(@"BAA inject: exception"); return NO; }
 }
 
 // Prefer classic Absinthe/anisette over SEP strong-DI BAA on the VM guest.
@@ -394,12 +624,28 @@ static void (*orig_svcFetchSignedDI)(id, SEL, id) = NULL;
 static void (*orig_baaUpdateFromAnisette)(id, SEL, id) = NULL;
 static void (*orig_baaAddAnisetteHeaders)(id, SEL, id) = NULL;
 static id (*orig_baaAllHeaders)(id, SEL) = NULL;
-static id (*orig_baaAllHeadersOpts)(id, SEL, id) = NULL;
+// allHeadersWithOptions: takes a scalar options bitmask, NOT an object. Typing
+// it as `id` made ARC objc_retain() the argument on entry: harmless when akd
+// passed 0 (objc_retain(nil) is a no-op), but during sign-in akd passes 7 and
+// objc_retain(0x7) faults (SIGSEGV at 0x7 in hooked_baaAllHeadersOpts).
+static id (*orig_baaAllHeadersOpts)(id, SEL, NSUInteger) = NULL;
 static BOOL (*orig_isStrongDeviceIdentitySupported)(id, SEL) = NULL;
 static void (*orig_shouldExcludeBAA)(id, SEL, id, id, id) = NULL;
 static void (*orig_baaV1Headers)(id, SEL, id, id, id) = NULL;
 static void (*orig_createBAASignature)(id, SEL, id, id) = NULL;
 static void (*orig_ak_addAttestationDataHeaders)(id, SEL) = NULL;
+// NSURLSession boundary: GSA sign-in (idmsa/gsa/appleid/setup.icloud) does not
+// go through ak_addAnisetteHeaders, so the password-verification request would
+// leave without the device/anisette headers and Apple returns "Verification
+// Failed". Stamp them on the outgoing mutable request, as the Frida agent does
+// (deploy/agent-src/agent.js injectSnapHdrs).
+static id (*orig_dataTaskWithRequestCompletion)(id, SEL, id, id) = NULL;
+static id (*orig_dataTaskWithRequest)(id, SEL, id) = NULL;
+static id (*orig_uploadTaskFromDataCompletion)(id, SEL, id, id, id) = NULL;
+// AKBAAAttestationData is serialized to other processes (appleaccountd) over
+// XPC via encodeWithCoder:; fill its anisette fields at encode time too, or the
+// client sees "incomplete Anisette info { M:(null), O:(null) }" and gets 401.
+static void (*orig_baaEncodeWithCoder)(id, SEL, id) = NULL;
 
 static NSString *ARDescribeObj(id obj) {
     if (!obj) return @"nil";
@@ -443,7 +689,9 @@ static void AROverlayBAAAttestation(id baa, ARSnapshot *s, const char *tag) {
                 orig_baaUpdateFromAnisette(baa, updateSel, anisette);
             } else if ([baa respondsToSelector:updateSel]) {
                 // Only for objects whose updateFromAnisetteData: is NOT our hook.
-                [baa performSelector:updateSel withObject:anisette];
+                // Typed objc_msgSend (not -performSelector:, which warns about an
+                // unknown-selector leak under ARC).
+                ((void (*)(id, SEL, id))objc_msgSend)(baa, updateSel, anisette);
             }
         } @catch (__unused NSException *e) {}
     }
@@ -838,6 +1086,10 @@ static id hooked_attestReqDataError(id self, SEL _cmd, id reqData, NSError **err
     id data = orig_attestReqDataError
                   ? orig_attestReqDataError(self, _cmd, reqData, error)
                   : nil;
+    if (ARStrongAttestation() && data) {
+        if (ARInjectPhoneBAA(data, reqData)) return data;   // genuine phone-SEP BAA
+        ar_log(@"attestationDataForRequestData:error: strong inject failed, overlaying instead");
+    }
     return ARWrapAttestationResult(data, s, "attestationDataForRequestData:error",
                                    error ? *error : nil);
 }
@@ -967,7 +1219,7 @@ static id hooked_baaAllHeaders(id self, SEL _cmd) {
     return headers;
 }
 
-static id hooked_baaAllHeadersOpts(id self, SEL _cmd, id opts) {
+static id hooked_baaAllHeadersOpts(id self, SEL _cmd, NSUInteger opts) {
     id headers = orig_baaAllHeadersOpts ? orig_baaAllHeadersOpts(self, _cmd, opts) : nil;
     ARSnapshot *s = ARCurrentSnapshot(NO);
     if ([headers isKindOfClass:[NSDictionary class]] && s.mdM.length) {
@@ -980,8 +1232,15 @@ static id hooked_baaAllHeadersOpts(id self, SEL _cmd, id opts) {
 }
 
 static BOOL hooked_isStrongDeviceIdentitySupported(id self, SEL _cmd) {
+    if (ARStrongAttestation()) {
+        BOOL v = orig_isStrongDeviceIdentitySupported
+                     ? orig_isStrongDeviceIdentitySupported(self, _cmd)
+                     : NO;
+        ar_log(@"isStrongDeviceIdentitySupported → %d (attestationMode=strong)", (int)v);
+        return v;
+    }
     if (ARDisableStrongDI()) {
-        ar_log(@"isStrongDeviceIdentitySupported → NO (disableStrongDeviceIdentity)");
+        ar_log(@"isStrongDeviceIdentitySupported → NO (legacy)");
         return NO;
     }
     BOOL v = orig_isStrongDeviceIdentitySupported
@@ -1034,6 +1293,60 @@ static void hooked_createBAASignature(id self, SEL _cmd, id fields, id completio
 static void hooked_ak_addAttestationDataHeaders(id self, SEL _cmd) {
     if (orig_ak_addAttestationDataHeaders) orig_ak_addAttestationDataHeaders(self, _cmd);
     ARForceRequestHeaders(self, ARCurrentSnapshot(NO), "ak_addAttestationDataHeaders");
+}
+
+// Apple auth hosts whose requests must carry the remote anisette headers.
+static BOOL ARIsAppleAuthURL(NSString *u) {
+    if (!u.length) return NO;
+    return [u containsString:@"gsa.apple.com"] || [u containsString:@"gsas.apple.com"] ||
+           [u containsString:@"idmsa.apple.com"] || [u containsString:@"appleid.apple.com"] ||
+           [u containsString:@"setup.icloud.com"];
+}
+
+// Stamp the snapshot onto an outgoing request, but only if it is mutable
+// (GSA uses NSMutableURLRequest; an immutable NSURLRequest would throw).
+static void ARStampGSARequest(id request) {
+    @try {
+        if (![request isKindOfClass:[NSMutableURLRequest class]]) return;
+        NSString *u = [[request URL] absoluteString] ?: @"";
+        if (!ARIsAppleAuthURL(u)) return;
+        ARSnapshot *s = ARCurrentSnapshot(NO);
+        if (!s.mdM.length) return;
+        ARForceRequestHeaders(request, s, "NSURLSession(GSA)");
+        if (s.serialNumber.length)
+            [request setValue:s.serialNumber forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+    } @catch (__unused NSException *e) {}
+}
+
+static id hooked_dataTaskWithRequestCompletion(id self, SEL _cmd, id request, id completion) {
+    ARStampGSARequest(request);
+    return orig_dataTaskWithRequestCompletion
+               ? orig_dataTaskWithRequestCompletion(self, _cmd, request, completion) : nil;
+}
+
+static id hooked_dataTaskWithRequest(id self, SEL _cmd, id request) {
+    ARStampGSARequest(request);
+    return orig_dataTaskWithRequest ? orig_dataTaskWithRequest(self, _cmd, request) : nil;
+}
+
+static id hooked_uploadTaskFromDataCompletion(id self, SEL _cmd, id request, id bodyData, id completion) {
+    ARStampGSARequest(request);
+    return orig_uploadTaskFromDataCompletion
+               ? orig_uploadTaskFromDataCompletion(self, _cmd, request, bodyData, completion) : nil;
+}
+
+static void hooked_baaEncodeWithCoder(id self, SEL _cmd, id coder) {
+    ARSnapshot *s = ARCurrentSnapshot(NO);
+    if (s.mdM.length) {
+        @try {
+            [self setValue:s.mdM forKey:@"machineID"];
+            if (s.md.length) [self setValue:s.md forKey:@"oneTimePassword"];
+            if (s.mdRinfo.length)
+                [self setValue:@([s.mdRinfo longLongValue]) forKey:@"routingInfo"];
+            ar_log(@"BAA encodeWithCoder: filled M/O/RINFO from snapshot");
+        } @catch (__unused NSException *e) {}
+    }
+    if (orig_baaEncodeWithCoder) orig_baaEncodeWithCoder(self, _cmd, coder);
 }
 
 #pragma mark - Install
@@ -1107,6 +1420,22 @@ static void ARInstallHooks(void) {
         ARReplaceInstanceMethod(req, NSSelectorFromString(@"ak_addAttestationDataHeaders"),
                                 (IMP)hooked_ak_addAttestationDataHeaders,
                                 (IMP *)&orig_ak_addAttestationDataHeaders);
+    }
+
+    // NSURLSession: stamp the snapshot onto GSA sign-in requests, which never
+    // reach ak_addAnisetteHeaders (the "Verification Failed" path).
+    Class urlSession = NSClassFromString(@"NSURLSession");
+    if (urlSession) {
+        ARReplaceInstanceMethod(urlSession, NSSelectorFromString(@"dataTaskWithRequest:completionHandler:"),
+                                (IMP)hooked_dataTaskWithRequestCompletion,
+                                (IMP *)&orig_dataTaskWithRequestCompletion);
+        ARReplaceInstanceMethod(urlSession, NSSelectorFromString(@"dataTaskWithRequest:"),
+                                (IMP)hooked_dataTaskWithRequest,
+                                (IMP *)&orig_dataTaskWithRequest);
+        ARReplaceInstanceMethod(urlSession, NSSelectorFromString(@"uploadTaskWithRequest:fromData:completionHandler:"),
+                                (IMP)hooked_uploadTaskFromDataCompletion,
+                                (IMP *)&orig_uploadTaskFromDataCompletion);
+        ar_log(@"NSURLSession GSA header injection installed");
     }
 
     // --- AuthKit BAA / Absinthe (not IDS NAC) ---
@@ -1211,8 +1540,47 @@ static void ARInstallHooks(void) {
                                 (IMP)hooked_baaAllHeaders, (IMP *)&orig_baaAllHeaders);
         ARReplaceInstanceMethod(baa, NSSelectorFromString(@"allHeadersWithOptions:"),
                                 (IMP)hooked_baaAllHeadersOpts, (IMP *)&orig_baaAllHeadersOpts);
+        ARReplaceInstanceMethod(baa, NSSelectorFromString(@"encodeWithCoder:"),
+                                (IMP)hooked_baaEncodeWithCoder, (IMP *)&orig_baaEncodeWithCoder);
     } else {
         ar_log(@"AKBAAAttestationData not loaded yet");
+    }
+
+    // AppleAccount Absinthe/NAC (Preferences). The three AAAbsintheContext NAC
+    // operations are obfuscated 12-char selectors ("XXXXXXXXXXXX:error:"): proxy
+    // each to the real phone over HTTP (deploy/absinthe_http_bridge.py), classify
+    // by return type (object = data, char = bool). Mirrors absinthe_guest.js.
+    Class absCtx = NSClassFromString(@"AAAbsintheContext");
+    if (absCtx) {
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(absCtx, &n);
+        for (unsigned int i = 0; i < n && gNacCount < AR_NAC_MAX; i++) {
+            SEL sel = method_getName(ms[i]);
+            const char *nm = sel_getName(sel);
+            if (strlen(nm) != 19 || strcmp(nm + 12, ":error:") != 0) continue;
+            BOOL alnum = YES;
+            for (int k = 0; k < 12; k++) {
+                char c = nm[k];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) { alnum = NO; break; }
+            }
+            if (!alnum) continue;
+            char *rt = method_copyReturnType(ms[i]);
+            BOOL isBool = rt && (rt[0] == 'c' || rt[0] == 'B');
+            if (rt) free(rt);
+            int idx = gNacCount;
+            gNacSel[idx] = sel;
+            if (ARReplaceInstanceMethod(absCtx, sel,
+                                        isBool ? (IMP)hooked_nac_bool : (IMP)hooked_nac_data,
+                                        &gNacOrig[idx])) {
+                gNacCount++;
+                ar_log(@"NAC proxied -[AAAbsintheContext %s] (%s)", nm, isBool ? "bool" : "data");
+            }
+        }
+        if (ms) free(ms);
+        if (gNacCount == 0) ar_log(@"AAAbsintheContext present but no NAC selectors matched");
+        else ar_log(@"AAAbsintheContext NAC: %d selector(s) proxied to phone via %@", gNacCount, ARNacBaseURL());
+    } else {
+        ar_log(@"AAAbsintheContext not loaded (not the Preferences sign-in process?)");
     }
 
     Class strongSigner = NSClassFromString(@"AKStrongDeviceIdentitySigner");

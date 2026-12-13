@@ -3,6 +3,7 @@
 # hands the host an invalid accepted socket: ENOTCONN/EINVAL). Reverse-forward
 # guest localhost → host bridges, and point the tweak's config there.
 #   6972  anisette mint   (host/anisette-vsock-bridge/bridge.py)
+#   6974  BAA sign        (deploy/baa_sign_bridge.py — only for attestationMode=strong)
 #   6973  Absinthe/NAC    (deploy/absinthe_http_bridge.py — start it separately
 #                          with --phone; forwarding the port here is harmless
 #                          even before it is up)
@@ -36,6 +37,7 @@ sleep 0.2
   -f -N \
   -R 6972:127.0.0.1:6972 \
   -R 6973:127.0.0.1:6973 \
+  -R 6974:127.0.0.1:6974 \
   -p "$SSH_PORT" "root@${GUEST_IP}"
 
 # 3) Point the tweak at the tunnel endpoints. The tweak reads CONFIG_PATH
@@ -44,18 +46,24 @@ sleep 0.2
 #    jailbroken shell (the bootstrap copy) is NOT visible. Write the real view
 #    via /rootfs (both primary and fallback), plus the bootstrap copy for any
 #    bootstrap-view process. bridgeURL -> 6972, nacBridgeURL -> 6973.
-"${SSH[@]}" -p "$SSH_PORT" "root@${GUEST_IP}" 'bash -s' <<'REMOTE'
+MODE="${ATTEST_MODE:-legacy}"
+"${SSH[@]}" -p "$SSH_PORT" "root@${GUEST_IP}" 'bash -s' "$MODE" <<'REMOTE'
 set -e
-PLIST_CONTENT='<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
+MODE="${1:-legacy}"
+PLIST_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
 <dict>
 	<key>bridgeURL</key>
 	<string>http://127.0.0.1:6972</string>
 	<key>nacBridgeURL</key>
 	<string>http://127.0.0.1:6973</string>
+	<key>baaBridgeURL</key>
+	<string>http://127.0.0.1:6974</string>
+	<key>attestationMode</key>
+	<string>${MODE}</string>
 </dict>
-</plist>'
+</plist>"
 # Targets akd / Preferences actually read (real view via /rootfs), plus the
 # bootstrap copy. mkdir + write are best-effort per target.
 for d in /rootfs/Library/Preferences /rootfs/var/mobile/Library/Caches /Library/Preferences /var/mobile/Library/Caches; do

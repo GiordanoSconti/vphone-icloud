@@ -11,6 +11,14 @@
 	     absent the tweak derives it from bridgeURL with port 6973. -->
 	<key>nacBridgeURL</key>
 	<string>http://192.168.64.1:6973</string>
+	<!-- Attestation mode: "legacy" (default) = classic anisette/Absinthe, force
+	     isStrongDeviceIdentitySupported=NO, no BAA. "strong" = present a genuine
+	     SEP-backed BAA signed by the real phone (deploy/baa_sign_bridge.py on
+	     baaBridgeURL / derived :6974). Acceptance by the sign-in server is
+	     unproven (docs/FAIRPLAY-DEVICE.md); legacy stays the safe default. -->
+	<key>attestationMode</key>
+	<string>legacy</string>
+	<!-- <key>baaBridgeURL</key><string>http://192.168.64.1:6974</string> -->
 	<!-- Force-disable AKDevice strong device identity / SEP BAA on the guest.
 	     Mint identity is iPhone10,5; guest hardware model is iPhone17,3. -->
 	<key>disableStrongDeviceIdentity</key>

@@ -31,7 +31,14 @@ default now (pref `hookAsyncCompletions`); the synchronous
 match the resident Frida agent, the tweak now also hooks `AKNativeAnisetteService` (the
 engine akd actually uses behind the controller facade): `_tq_anisetteData…`, the fetch and
 legacy completions (short-circuited), and `_isProcessExemptedFromVMBAA → YES`, so the local
-ADI that fails with -45017 is never consulted. Completing the sign-in is the remaining item.
+ADI that fails with -45017 is never consulted. Entering the password then returned "Verification Failed": AppleAccount sign-in needs the
+three `AAAbsintheContext` NAC operations, which are per-call challenge/response bound to the
+device keys and which the guest cannot compute. The resident Frida agent proxies them to the
+real phone; the tweak now does the same over HTTP via `deploy/absinthe_http_bridge.py`
+(`/v1/nac/new`, `/v1/nac/call`), hooking the obfuscated NAC selectors on `AAAbsintheContext`
+in Preferences. The guest stays Frida-free; the host keeps the phone link. Also added GSA
+header injection at the `NSURLSession` boundary and `AKBAAAttestationData encodeWithCoder:`
+fill. A SIGSEGV then hit akd during sign-in: `hooked_baaAllHeadersOpts` typed `allHeadersWithOptions:`'s scalar options bitmask as `id`, so ARC objc_retain()'d it — fine at 0, a fault at `objc_retain(0x7)` when akd passed 7. Fixed by typing the argument `NSUInteger`. A `strong` attestation mode was then added (config `attestationMode`, default `legacy`): it injects a real phone-SEP BAA (`deploy/baa_sign_bridge.py`, `/v1/baa/sign`, port 6974) into `attestationDataForRequestData:error:` instead of disabling strong DI — the same primitive `fp_sap_bridge.py` uses for the store, opt-in because the sign-in server's acceptance is unproven. Remaining: run the NAC bridge and retry the sign-in end to end.
 
 ## Why
 

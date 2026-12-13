@@ -124,7 +124,29 @@ carry the mint without them. To match what the resident Frida agent does (which 
 sign-in), the tweak now also hooks `AKNativeAnisetteService` — the engine akd actually uses,
 behind the controller facade — short-circuiting `_tq_anisetteData…`, the fetch/legacy
 completions and `_isProcessExemptedFromVMBAA → YES`, so the local ADI (which fails -45017)
-is never consulted. Completing the Apple ID sign-in is the remaining item.
+is never consulted. Entering the password then returned "Verification Failed": the AppleAccount sign-in needs
+the three `AAAbsintheContext` NAC operations (per-call challenge/response bound to the
+device keys), which the guest cannot compute. The resident Frida agent proxies them to the
+real phone (`deploy/absinthe_bridge.py` + `absinthe_guest.js`); the tweak now does the same
+over plain HTTP: `deploy/absinthe_http_bridge.py` keeps the phone link and exposes
+`/v1/nac/new` and `/v1/nac/call`, and the tweak hooks the obfuscated NAC selectors on
+`AAAbsintheContext` in Preferences, POSTing each call to the bridge. The guest stays
+Frida-free; the host keeps the phone link, as the anisette mint already does. Also added:
+GSA request header injection at the `NSURLSession` boundary and `AKBAAAttestationData
+encodeWithCoder:` fill. Run the NAC bridge alongside the anisette bridge (below). A later SIGSEGV in akd during sign-in was a hook-signature bug: `allHeadersWithOptions:` takes a scalar options bitmask, not an object, but the hook typed it as `id`, so ARC retained the argument — harmless at 0, a fault at `objc_retain(0x7)` when akd passed 7. Fixed by typing it `NSUInteger`.
+
+**Legacy vs strong attestation (config `attestationMode`).** `legacy` (default) is the
+classic anisette/Absinthe path above: `isStrongDeviceIdentitySupported` forced to NO, no
+BAA. `strong` presents a genuine SEP-backed Basic Attestation: the tweak hooks
+`attestationDataForRequestData:error:`, reads the live `_signingDataHash`, has the real
+phone's SEP sign it via `deploy/baa_sign_bridge.py` (`POST /v1/baa/sign`, port 6974,
+`-[AKAttestationSigner _baaSignatureForData:completion:]` + `AMSBAAKeychainItems.BAACert`),
+and sets `baaSignature`/`baaCert` on the returned `AKBAAAttestationData` — the same
+injection `deploy/fp_sap_bridge.py` uses for the App Store buyProduct path. Whether the
+sign-in server accepts a strong BAA is unproven (`docs/FAIRPLAY-DEVICE.md` saw it refused
+for sign-in, accepted for the store), so `strong` is opt-in. Enable with
+`ATTEST_MODE=strong ./deploy/run_bridge_tunnel.sh <guest-ip>` and run the BAA bridge:
+`./deploy/run_baa_sign.sh --phone <phone-ip>:27042`.
 
 ```bash
 # 1. vphone-cli 2.19.0 sources: the three patches, one build, the allowlist
