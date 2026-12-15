@@ -12,6 +12,9 @@
 #                          with --phone; forwarding the port is harmless if down)
 # Usage: ./deploy/run_bridge_tunnel.sh [guest-ip=192.168.64.11] [ssh-port=22]
 # Env:   ATTEST_MODE=legacy|strong  SHEET_FIX=off|legacy  MESCAL=off|on
+#        AUTHDLG=off|on  (present the authorization password sheet in the App Store
+#                         UI app; defaults to follow MESCAL. When on, the App Store
+#                         app is killed so it relaunches with the presenter.)
 set -euo pipefail
 
 GUEST_IP="${1:-192.168.64.11}"
@@ -54,14 +57,18 @@ sleep 0.2
 MODE="${ATTEST_MODE:-legacy}"
 SHEET="${SHEET_FIX:-off}"
 MESCAL="${MESCAL:-off}"
-"${SSH[@]}" -p "$SSH_PORT" "root@${GUEST_IP}" 'bash -s' "$MODE" "$SHEET" "$MESCAL" <<'REMOTE'
+AUTHDLG="${AUTHDLG:-$MESCAL}"
+"${SSH[@]}" -p "$SSH_PORT" "root@${GUEST_IP}" 'bash -s' "$MODE" "$SHEET" "$MESCAL" "$AUTHDLG" <<'REMOTE'
 set -e
 MODE="${1:-legacy}"
 SHEET="${2:-off}"
 MESCAL="${3:-off}"
+AUTHDLG="${4:-off}"
 MREL="<false/>"; [ "$MESCAL" = on ] && MREL="<true/>"
 # Turn on the buyProduct observer whenever the Mescal relay is on (store verdict).
 LBUY="<false/>"; [ "$MESCAL" = on ] && LBUY="<true/>"
+# Present the authorization password sheet in the App Store UI app.
+ADLG="<false/>"; [ "$AUTHDLG" = on ] && ADLG="<true/>"
 PLIST_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
@@ -82,6 +89,8 @@ PLIST_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 	${MREL}
 	<key>logBuyProduct</key>
 	${LBUY}
+	<key>authDialog</key>
+	${ADLG}
 </dict>
 </plist>"
 # Targets akd / Preferences actually read (real view via /rootfs), plus the
@@ -100,6 +109,12 @@ launchctl kickstart -k system/com.apple.accountsd 2>/dev/null || killall account
 # bounce it when either is on so the relay/fix loads in it.
 if [ "$SHEET" != off ] || [ "$MESCAL" = on ]; then
   launchctl kickstart -k system/com.apple.appstored 2>/dev/null || killall appstored 2>/dev/null || true
+fi
+# The App Store UI app only loads the authorization-dialog presenter on a fresh
+# launch, so kill it (the user reopens it) when AUTHDLG is on.
+if [ "$AUTHDLG" = on ]; then
+  killall AppStore 2>/dev/null || true
+  echo "[tunnel] App Store app killed — reopen it on the guest to load the auth-dialog presenter"
 fi
 REMOTE
 

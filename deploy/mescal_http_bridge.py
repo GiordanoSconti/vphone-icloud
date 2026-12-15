@@ -62,6 +62,54 @@ DEFAULT_BIND = "0.0.0.0"
 _DATA_OPS = {"exchange", "sign", "prime"}
 
 
+class AuthDialogStore:
+    """Relay point for the App Store authorization password dialog.
+
+    appstored POSTs the kind=authorization dialog it received (but cannot present)
+    to /v1/authdialog/pending. The App Store UI app polls /v1/authdialog/current,
+    presents a password sheet, and POSTs the typed password to /v1/authdialog/submit.
+    An incrementing id lets the UI app detect a new dialog and lets a later caller
+    collect the matching answer. Milestone 1: store + round-trip only (no resubmit).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._pending = None           # dict currently awaiting an answer
+        self._answers = {}             # id -> {"password":..., "cancelled":bool, "ts":...}
+
+    def put_pending(self, dlg: dict) -> int:
+        with self._lock:
+            self._seq += 1
+            dlg = dict(dlg)
+            dlg["id"] = self._seq
+            self._pending = dlg
+            return self._seq
+
+    def current(self):
+        with self._lock:
+            return dict(self._pending) if self._pending else None
+
+    def submit(self, dialog_id: int, password, cancelled: bool) -> bool:
+        with self._lock:
+            self._answers[dialog_id] = {
+                "password": password,
+                "cancelled": bool(cancelled),
+                "ts": time.time(),
+            }
+            # Clear the pending slot once its answer arrives so the UI stops showing it.
+            if self._pending and self._pending.get("id") == dialog_id:
+                self._pending = None
+            return True
+
+    def answer(self, dialog_id: int):
+        with self._lock:
+            return self._answers.get(dialog_id)
+
+
+_authdlg = AuthDialogStore()
+
+
 class Phone:
     """Frida link to the phone's accountsd running fp_sap_engine's JS."""
 
@@ -144,13 +192,57 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def do_GET(self) -> None:  # noqa: N802
-        if urlparse(self.path).path == "/health":
+        path = urlparse(self.path).path
+        if path == "/health":
             self._json(200, {"ok": True})
-        else:
-            self._json(404, {"ok": False, "error": "not found"})
+            return
+        # App Store UI app polls this for a pending authorization dialog.
+        if path == "/v1/authdialog/current":
+            cur = _authdlg.current()
+            self._json(200, cur if cur else {"ok": True, "kind": None})
+            return
+        # Collect the answer for a given dialog id (used by the resubmit path later).
+        if path == "/v1/authdialog/answer":
+            try:
+                did = int(urlparse(self.path).query.split("id=", 1)[1].split("&", 1)[0])
+            except (IndexError, ValueError):
+                self._json(400, {"ok": False, "error": "missing id"})
+                return
+            ans = _authdlg.answer(did)
+            self._json(200, {"ok": True, "answered": ans is not None, "answer": ans})
+            return
+        self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+
+        # Authorization-dialog relay — these do NOT require the phone (M1 round-trip).
+        if path == "/v1/authdialog/pending":
+            try:
+                dlg = json.loads(self._body() or b"{}")
+            except ValueError:
+                self._json(400, {"ok": False, "error": "bad json"})
+                return
+            did = _authdlg.put_pending(dlg)
+            print(f"[authdlg] pending #{did} kind={dlg.get('kind')} "
+                  f"buyParams={len(dlg.get('buyParams') or '')}B", flush=True)
+            self._json(200, {"ok": True, "id": did})
+            return
+        if path == "/v1/authdialog/submit":
+            try:
+                ans = json.loads(self._body() or b"{}")
+            except ValueError:
+                self._json(400, {"ok": False, "error": "bad json"})
+                return
+            did = int(ans.get("id", -1))
+            cancelled = bool(ans.get("cancelled"))
+            pw = ans.get("password")
+            _authdlg.submit(did, pw, cancelled)
+            print(f"[authdlg] submit #{did} cancelled={cancelled} "
+                  f"password={'<set>' if pw else '<none>'}", flush=True)
+            self._json(200, {"ok": True})
+            return
+
         if _phone is None:
             self._json(503, {"ok": False, "error": "phone not connected"})
             return
