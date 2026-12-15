@@ -20,6 +20,18 @@ if [[ ! -f "$TWEAK_DIR/AnisetteRemote.dylib" ]]; then
   "$ROOT/deploy/build_tweak.sh"
 fi
 
+# Sign the dylib on the HOST before shipping it. The Makefile does not sign, and
+# the guest usually has no ldid, so an unsigned ad-hoc dylib would be silently
+# skipped by libinjector/amfi and never inject into akd/accountsd. This host-side
+# sign is the safety net (build_tweak.sh also signs); without it the tweak "loads
+# nowhere" with no error. Needs ldid on the Mac (brew install ldid).
+if command -v ldid >/dev/null 2>&1; then
+  ldid -S "$TWEAK_DIR/AnisetteRemote.dylib"
+  echo "[deploy] signed host-side (ldid -S)"
+else
+  echo "[deploy] WARNING: ldid not on host — dylib UNSIGNED, will NOT inject into daemons. Run: brew install ldid" >&2
+fi
+
 SSH=(sshpass -p alpine ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$SSH_PORT")
 SCP=(sshpass -p alpine scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "$SSH_PORT")
 
