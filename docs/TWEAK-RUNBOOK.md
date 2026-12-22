@@ -200,3 +200,55 @@ Expected in the log at Settings launch / sign-in:
   this reason, so `deploy_tweak.sh` no longer clobbers a working config.
 - The background bridges log to `/tmp/nac.log`, `/tmp/baa.log` and `/tmp/mescal.log`;
   open them in separate windows (no `>`/`&`) to watch live.
+
+
+## 6. Native payment sheet — sandbox entitlement fix (+ persistence)
+
+**What it fixes:** on the fused guest, appstored's sandbox DENIED the mach-lookup of
+`com.apple.ServicesPaymentAngel` (kr=1100 BOOTSTRAP_NOT_PRIVILEGED) → the daemon logged
+"Failed to create BSService connection" (PaymentSheetXPCClient -1) and the native
+payment/authorization sheet never presented. Real devices allow it; the VM's sandbox
+PROFILE was stricter than stock. Adding the mach names as an entitlement exception
+overrides the profile (kr 1100→1102); the sheet then presents AND authorizes
+("Payment authorized with PET from AuthKit").
+
+**Patched binary (persistent, on the data volume):**
+- `/var/mobile/appstored` — stock appstored re-signed ad-hoc (`ldid -S`) with
+  `com.apple.security.exception.mach-lookup.global-name` extended to add:
+  `com.apple.ServicesPaymentAngel`, `com.apple.frontboard.workspace-service`,
+  `com.apple.frontboard.launchservices`.
+- `/var/mobile/com.apple.appstored.patched.plist` — copy of the stock appstored
+  LaunchDaemon with Program/ProgramArguments repointed to `/var/mobile/appstored`.
+
+Re-sign (on the Mac; ldid = /opt/homebrew/bin/ldid):
+```
+ldid -S appstored.ent.plist appstored      # ent.plist = stock ents + the 3 names
+grep -a -o -m1 ServicesPaymentAngel /var/mobile/appstored   # -> prints the name (ENT-OK)
+```
+
+**Auto-persistence at boot** (RootHide bootstraps all of `/var/jb/Library/LaunchDaemons`):
+- `/var/jb/Library/LaunchDaemons/com.vphone.appstored-patch.plist` — RunAtLoad daemon,
+  modeled on `com.vphone.tweak-activate` (`__Patched=true`, jbroot-absolute `/bin/sh`).
+- `/var/jb/usr/local/bin/vphone-appstored-patch.sh` — `sleep 8`, then
+  `launchctl bootout system/com.apple.appstored` + `bootstrap` the patched plist.
+- logs: `/var/mobile/Library/Caches/vphone-appstored-patch.{out,err}`
+
+**Manual fallback / re-apply:** `sh /var/mobile/apply_appstored_patch.sh`
+
+**Verify (any time):**
+```
+launchctl print system/com.apple.appstored | grep -E 'program =|state ='
+# program must be  .../var/mobile/appstored   (the entitled binary)
+```
+
+**Emergency restore to stock appstored:**
+```
+launchctl bootout system/com.apple.appstored
+launchctl bootstrap system /rootfs/System/Library/LaunchDaemons/com.apple.appstored.plist
+```
+
+**Scope / limits:** this presents + authorizes the native sheet only. The *purchase
+completion* (free-app Get) still needs the buyProduct credential: the tweak already
+injects `afds` into the buyProduct body (`hooked_fdsRunTask`; server accepts afds=ready),
+so the residual blocker is the 32-char `serverResponse.passwordToken` — the native sheet
+yields a PET (523 char), not that token. See §7 / completion notes.
