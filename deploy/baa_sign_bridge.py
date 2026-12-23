@@ -70,74 +70,95 @@ function dataFromHex(h) {
 }
 const KEEP = [];
 
+let CERT_DIAG = '';
 function baaCert() {
   try {
     const kc = C('AMSBAAKeychainItems');
-    if (kc.isNull()) return null;
+    if (kc.isNull()) { CERT_DIAG = 'no-class AMSBAAKeychainItems'; return null; }
     let inst = NULL;
     if (responds(kc, 'sharedInstance')) inst = m0(kc, S('sharedInstance'));
     if (inst.isNull()) { try { inst = m0(m0(kc, S('alloc')), S('init')); } catch (e) {} }
-    if (inst.isNull() || !responds(inst, 'BAACert')) return null;
+    if (inst.isNull()) { CERT_DIAG = 'instance-nil'; return null; }
+    if (!responds(inst, 'BAACert')) { CERT_DIAG = 'no-BAACert-sel'; return null; }
     const cert = m0(inst, S('BAACert'));
-    if (cert.isNull() || !responds(cert, 'length')) return null;
+    if (cert.isNull()) { CERT_DIAG = 'BAACert-nil(not-provisioned-or-locked)'; return null; }
+    if (!responds(cert, 'length')) { CERT_DIAG = 'BAACert-not-NSData(' + cls(cert) + ')'; return null; }
+    CERT_DIAG = 'ok';
     return { b64: b64(cert), len: Number(mU(cert, S('length'))) };
-  } catch (e) { return null; }
+  } catch (e) { CERT_DIAG = 'ex ' + e; return null; }
 }
 
 rpc.exports = {
-  // Sign one attestation hash with the phone's SEP BAA key. Promise: resolves
-  // from the async completion (exports_sync blocks the Python caller on it).
+  // Sign the guest's attestation hash with the phone's SEP BAA key via the DIRECT
+  // SecKey primitive (com.apple.locationd.BAA.key) — the one fp_sap_bridge.py proved
+  // works (baa_material.json). Reads the leaf cert (com.apple.locationd.BAA.leafCert).
+  // Synchronous: no completion block, no NativeCallback.
   baasign(hashHex) {
-    return new Promise((resolve) => {
+    try {
+      const K = (n) => { try { const a = g(n); return (a && !a.isNull()) ? a.readPointer() : NULL; } catch (e) { return NULL; } };
+      const SecItemCopyMatching = new NativeFunction(g('SecItemCopyMatching'), 'int', [P, P]);
+      const SecKeyCreateSignature = new NativeFunction(g('SecKeyCreateSignature'), P, [P, P, P, P]);
+      const msgObj = new NativeFunction(msg, P, [P, P, P]);
+      const msgSet = new NativeFunction(msg, 'void', [P, P, P, P]);
+      const msgIdx = new NativeFunction(msg, P, [P, P, 'uint64']);
+      const mkstr = (x) => msgObj(C('NSString'), S('stringWithUTF8String:'), Memory.allocUtf8String(x));
+      const LABEL = 'com.apple.locationd.BAA.key';
+      const CERTLEAF = 'com.apple.locationd.BAA.leafCert';
+
+      const data = dataFromHex(hashHex || '');
+      if (data.isNull()) return { ok: false, why: 'hex decode -> nil' };
+
+      // locate the SEP private key by label
+      const q = m0(C('NSMutableDictionary'), S('dictionary'));
+      const setq = (v, k) => { if (!v.isNull() && !k.isNull()) msgSet(q, S('setObject:forKey:'), v, k); };
+      setq(K('kSecClassKey'), K('kSecClass'));
+      setq(K('kSecAttrKeyClassPrivate'), K('kSecAttrKeyClass'));
+      setq(mkstr(LABEL), K('kSecAttrLabel'));
+      setq(K('kCFBooleanTrue'), K('kSecReturnRef'));
+      setq(K('kSecMatchLimitOne'), K('kSecMatchLimit'));
+      const outp = Memory.alloc(Process.pointerSize); outp.writePointer(NULL);
+      const st = SecItemCopyMatching(q, outp);
+      const key = outp.readPointer();
+      if (st !== 0 || key.isNull()) return { ok: false, why: 'BAA key not found label=' + LABEL + ' status=' + st };
+
+      // sign: ECDSA digest X9.62 SHA256 (DER over the 32-byte signingDataHash)
+      const algo = K('kSecKeyAlgorithmECDSASignatureDigestX962SHA256');
+      if (algo.isNull()) return { ok: false, why: 'no ECDSA digest algo const' };
+      const errp = Memory.alloc(Process.pointerSize); errp.writePointer(NULL);
+      const sig = SecKeyCreateSignature(key, algo, data, errp);
+      let sigB64 = null, sigLen = 0;
+      if (!sig.isNull() && responds(sig, 'length')) { sigLen = Number(mU(sig, S('length'))); sigB64 = b64(sig); }
+      if (!sigB64) { let ew = ''; try { const e = errp.readPointer(); if (!e.isNull()) ew = cstr(m0(e, S('description'))) || 'err'; } catch (e2) {} return { ok: false, why: 'SecKeyCreateSignature nil ' + ew }; }
+
+      // locate the leaf cert by label (enumerate certificates, match the label)
+      let certB64 = null, certLen = 0;
       try {
-        ['/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit',
-         '/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices'
-        ].forEach((p) => { try { Module.load(p); } catch (e) {} });
-        const data = dataFromHex(hashHex || '');
-        if (data.isNull()) { resolve({ ok: false, why: 'hash decode -> nil' }); return; }
-        const sc = C('AKAttestationSigner');
-        if (sc.isNull()) { resolve({ ok: false, why: 'no AKAttestationSigner' }); return; }
-        let signer = NULL;
-        try { signer = m0(m0(sc, S('alloc')), S('init')); } catch (e) {}
-        if (signer.isNull()) { resolve({ ok: false, why: 'signer init nil' }); return; }
-        m0(signer, S('retain'));
-        const cert = baaCert();
-
-        // Completion block (global block, invoke = NativeCallback(sig, err)).
-        const descr = Memory.alloc(16); descr.writeU64(0); descr.add(8).writeU64(32);
-        const blk = Memory.alloc(32);
-        blk.writePointer(g('_NSConcreteGlobalBlock'));
-        blk.add(8).writeS32(1 << 28); blk.add(12).writeS32(0);
-        let done = false;
-        const cb = new NativeCallback(function (self, sig, err) {
-          if (done) return; done = true;
-          try {
-            let sigB64 = null, sigLen = 0;
-            if (!sig.isNull() && responds(sig, 'length')) { sigLen = Number(mU(sig, S('length'))); sigB64 = b64(sig); }
-            else if (!sig.isNull()) {
-              ['signature', 'attestation', 'data', 'baaSignature'].forEach((acc) => {
-                if (!sigB64 && responds(sig, acc)) { const d = m0(sig, S(acc)); if (!d.isNull() && responds(d, 'length')) { sigLen = Number(mU(d, S('length'))); sigB64 = b64(d); } }
-              });
+        const cq = m0(C('NSMutableDictionary'), S('dictionary'));
+        const setc = (v, k) => { if (!v.isNull() && !k.isNull()) msgSet(cq, S('setObject:forKey:'), v, k); };
+        setc(K('kSecClassCertificate'), K('kSecClass'));
+        setc(K('kCFBooleanTrue'), K('kSecReturnAttributes'));
+        setc(K('kCFBooleanTrue'), K('kSecReturnData'));
+        setc(K('kSecMatchLimitAll'), K('kSecMatchLimit'));
+        const cout = Memory.alloc(Process.pointerSize); cout.writePointer(NULL);
+        const cst = SecItemCopyMatching(cq, cout);
+        const carr = cout.readPointer();
+        if (cst === 0 && !carr.isNull() && responds(carr, 'count')) {
+          const n = Number(mU(carr, S('count')));
+          for (let i = 0; i < n; i++) {
+            const item = msgIdx(carr, S('objectAtIndex:'), i);
+            const l = msgObj(item, S('objectForKey:'), K('kSecAttrLabel'));
+            const lbl = l.isNull() ? '' : (cstr(m0(l, S('description'))) || '');
+            if (lbl.indexOf(CERTLEAF) !== -1) {
+              const dat = msgObj(item, S('objectForKey:'), K('kSecValueData'));
+              if (!dat.isNull() && responds(dat, 'length')) { certLen = Number(mU(dat, S('length'))); certB64 = b64(dat); }
+              break;
             }
-            const er = (err && !err.isNull()) ? (cstr(m0(err, S('localizedDescription'))) || cls(err)) : null;
-            resolve({ ok: !!sigB64, sigB64: sigB64, sigLen: sigLen,
-                      certB64: cert ? cert.b64 : null, certLen: cert ? cert.len : 0, err: er });
-          } catch (e) { resolve({ ok: false, why: 'cb ' + e }); }
-        }, 'void', [P, P, P]);
-        blk.add(16).writePointer(cb); blk.add(24).writePointer(descr);
-        KEEP.push(blk, descr, cb, data);
-        setTimeout(() => { if (!done) { done = true; resolve({ ok: false, why: 'phone timeout 30s' }); } }, 30000);
-
-        if (responds(signer, 'signatureForData:options:completion:')) {
-          const opts = m0(C('NSMutableDictionary'), S('dictionary'));
-          m3(signer, S('signatureForData:options:completion:'), data, opts, blk);
-        } else if (responds(signer, '_baaSignatureForData:completion:')) {
-          m2(signer, S('_baaSignatureForData:completion:'), data, blk);
-        } else {
-          done = true; resolve({ ok: false, why: 'signer lacks signature selector' });
+          }
         }
-      } catch (e) { resolve({ ok: false, why: 'baasign ' + e }); }
-    });
+      } catch (e) {}
+
+      return { ok: !!sigB64, sigB64: sigB64, sigLen: sigLen, certB64: certB64, certLen: certLen };
+    } catch (e) { return { ok: false, why: 'baasign ' + e }; }
   }
 };
 """
@@ -223,8 +244,8 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--phone", default="192.168.0.216:27042")
-    ap.add_argument("--phone-process", default="accountsd",
-                    help="phone process with AKAttestationSigner + a provisioned SEP BAA key")
+    ap.add_argument("--phone-process", default="akd",
+                    help="phone process whose keychain reaches com.apple.locationd.BAA.key (akd)")
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     a = ap.parse_args()

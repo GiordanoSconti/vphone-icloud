@@ -252,3 +252,75 @@ completion* (free-app Get) still needs the buyProduct credential: the tweak alre
 injects `afds` into the buyProduct body (`hooked_fdsRunTask`; server accepts afds=ready),
 so the residual blocker is the 32-char `serverResponse.passwordToken` — the native sheet
 yields a PET (523 char), not that token. See §7 / completion notes.
+
+
+## 7. Strong attestation (phone-SEP BAA): the WORKING primitive + completion state
+
+**Key correction (2026-12-23):** `AMSBAAKeychainItems.BAACert` / `IntermediateRootCert`
+are ALWAYS null on this phone — they are NOT the BAA source. The real BAA material is
+the **locationd** keychain, signed by the phone SEP:
+- private key: `com.apple.locationd.BAA.key` → sign with `SecKeyCreateSignature`
+  (ECDSA `kSecKeyAlgorithmECDSASignatureDigestX962SHA256`, DER over the 32-byte hash)
+- certs: `com.apple.locationd.BAA.leafCert` (leaf, valid to ~2027-10), `...intCert`
+- read/sign from the phone's **akd** process.
+
+Verify the phone primitive (self-test, writes deploy/diag/baa_material.json):
+```
+deploy/fp_sap_bridge.py --phone <ip>:27042 --baa-seckey-sign
+# -> [sk] digest: SIGNED ... ; pubkey BFXd...; cert[0..1] com.apple.locationd.BAA.{int,leaf}Cert
+```
+
+**baa_sign_bridge.py was rewritten** to use this SecKey primitive (it previously used
+`-[AKAttestationSigner _baaSignatureForData:]` + `AMSBAAKeychainItems.BAACert` → always
+nil, which made strong silently fail). Default `--phone-process` is now `akd`. Its
+`POST /v1/baa/sign` returns `{ok, sig:<DER ECDSA b64>, cert:<leaf b64>}` — what the
+tweak's `ARInjectPhoneBAA` expects.
+
+**Tweak strong-mode fixes (AnisetteRemote.m):**
+- `hooked_isStrongDeviceIdentitySupported`: in `attestationMode=strong`, force → YES
+  (the guest has no native SEP strong-DI; we inject a real phone BAA, so claim support).
+- `hooked_shouldExcludeBAA`: in strong mode, never exclude (keep the injected phone BAA);
+  it previously excluded whenever `disableStrongDeviceIdentity` defaulted YES.
+
+**End-to-end result (strong + fixed bridge + tweak rebuild):**
+- `isStrongDeviceIdentitySupported → 1 (attestationMode=strong, forced)`
+- `BAA inject: set baaSignature(96)+baaCert(1080) from phone SEP`  (akd/accountsd/appstored)
+- native authenticate now yields a VERIFIED account: `_finishWithVerifiedAccount
+  account=ACAccount`, and the ADI `-45061` / `AKAnisetteError -8004` error is GONE.
+
+**Remaining for free-app completion:** buyProduct still returns the authorization dialog
+(`code=6`, `customerMessage="Sign in with Apple Account"`) because the 32-char
+`serverResponse.passwordToken` is not yet captured/injected — the `AUTHZ` capture is gated
+on `authDialog=on`. Next step: bring up with `AUTHDLG=on`, enter the password in the
+in-app dialog on the guest → the tweak caches the passwordToken and injects it into
+buyProduct (SAP via Mescal + afds are already accepted). SAP + afds + pwtok = completion.
+
+**Build/deploy of the tweak:** `deploy/build_tweak.sh` (make clean all + ldid -S), then
+`deploy/deploy_tweak.sh <guest-ip>` (scp + bounce akd/accountsd; preserves the live
+config). Also `gc "launchctl kickstart -k system/com.apple.appstored"` to load the new
+tweak into appstored (the entitled override service — safe).
+
+
+### 7.1 Completion status (2026-12-23 ~04:00) — one step from a native free download
+
+With the BAA bridge fixed + the strong-mode tweak fixes, the native flow now reaches:
+- `isStrongDeviceIdentitySupported → 1 (attestationMode=strong, forced)`
+- `BAA inject: set baaSignature(96)+baaCert(1080) from phone SEP`
+- `_finishWithVerifiedAccount account=ACAccount` (verified; ADI -45061 gone)
+- `AMSAuthenticateResult.serverResponse` carries the real 32-char `passwordToken`
+  (+ `altDsid`). A new tweak hook on `-[AMSAuthenticateResult serverResponse]` caches it:
+  `AUTHZ passwordToken cached from serverResponse getter (len=32)`.
+
+**Remaining gap (the last step): cross-process token relay.** `gAuthToken` is a
+per-process global. The authenticate (and the serverResponse getter that yields the
+token) runs in the **App Store app**, but `buyProduct` runs in **appstored** — a
+different process — so appstored's `gAuthToken` is still empty and its buyProduct
+injection has nothing to attach ("Sign in with Apple Account" returns).
+
+The project already has the cross-process mechanism (the authDialog relay: publish the
+credential to the bridge `/v1/authdialog/answer`, appstored fetches + caches it, then
+injects X-Token/body passwordToken + X-Apple-TID-Action on the next SAP-signed
+buyProduct). Next step: wire the regular-flow capture (App Store app) to publish the
+token the same way, so appstored picks it up — or capture it directly in appstored if
+its own authenticate reaches serverResponse. Then SAP (Mescal, working) + afds (working)
++ passwordToken = completion.

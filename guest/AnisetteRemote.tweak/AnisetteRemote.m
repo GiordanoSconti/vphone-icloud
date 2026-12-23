@@ -164,22 +164,24 @@ static BOOL ARStrongAttestation(void) {
     return on;
 }
 
-// paymentSheetFix: "off" (default) | "legacy". On this guest appstored presents
-// the App Store authorization sheet in-process via SPKPaymentSheet /
-// ServicesPaymentAngel, which never launches the Angel, so the sheet silently
-// never appears. "legacy" pins the SPK-decision getters to NO (steering onto the
-// AuthKit presentation that the working iCloud dialogs use) and fills the nil
-// presenting-scene getters with the App Store's foreground scene.
-static BOOL ARPaymentFixLegacy(void) {
-    static BOOL loaded = NO;
-    static BOOL on = NO;
-    if (!loaded) {
+// paymentSheetFix: "off" (default) | "legacy" | "remote". appstored presents the
+// App Store authorization sheet in-process via SPKPaymentSheet / ServicesPaymentAngel,
+// which never launches the Angel, so the sheet silently never appears.
+//   "legacy" pins the SPK-decision getters to NO (AuthKit presentation) + scene fill.
+//   "remote" redirects -[AMSPaymentSheetTask _performInProcessTask] to _performRemoteTask
+//            so the daemon hands presentation to the foreground UI app (which can host
+//            the sheet, like the iCloud dialogs that work in this VM).
+static NSString *ARPaymentFixMode(void) {
+    static NSString *mode = nil;
+    if (!mode) {
         id m = ARConfigDict()[@"paymentSheetFix"];
-        on = [m isKindOfClass:[NSString class]] && [m caseInsensitiveCompare:@"legacy"] == NSOrderedSame;
-        loaded = YES;
+        mode = [m isKindOfClass:[NSString class]] ? [[m lowercaseString] copy] : @"off";
     }
-    return on;
+    return mode;
 }
+static BOOL ARPaymentFixLegacy(void) { return [ARPaymentFixMode() isEqualToString:@"legacy"]; }
+static BOOL ARPaymentFixRemote(void) { return [ARPaymentFixMode() isEqualToString:@"remote"]; }
+static BOOL ARPaymentFixEnabled(void) { return ARPaymentFixLegacy() || ARPaymentFixRemote(); }
 
 // BAA-sign bridge (the phone SEP). nacBridgeURL-style: baaBridgeURL pref, else
 // the anisette host with port 6974.
@@ -228,6 +230,32 @@ static NSData *ARHTTPPost(NSString *urlStr, NSDictionary *headers, NSData *body,
                                         }];
     [task resume];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)65 * NSEC_PER_SEC));
+    if (outStatus) *outStatus = http ? http.statusCode : -1;
+    return rbody;
+}
+
+// Synchronous GET; blocks only the calling thread. Returns the response body and,
+// via outStatus, the HTTP status. Used by the App Store UI app to poll the bridge
+// for a pending authorization dialog.
+static NSData *ARHTTPGet(NSString *urlStr, NSInteger *outStatus) {
+    if (outStatus) *outStatus = -1;
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 15;
+    __block NSData *rbody = nil;
+    __block NSHTTPURLResponse *http = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task =
+        [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                                            rbody = d;
+                                            if ([r isKindOfClass:[NSHTTPURLResponse class]]) http = (NSHTTPURLResponse *)r;
+                                            dispatch_semaphore_signal(sem);
+                                        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)18 * NSEC_PER_SEC));
     if (outStatus) *outStatus = http ? http.statusCode : -1;
     return rbody;
 }
@@ -417,6 +445,25 @@ static BOOL ARLogBuyProduct(void) {
 static BOOL ARIsStoreClient(void) {
     const char *n = getprogname() ?: "";
     return strstr(n, "appstored") || strstr(n, "itunesstored") || strstr(n, "storedownloadd");
+}
+
+// The foreground App Store UI app (com.apple.AppStore, progname "AppStore").
+// Note the capital S: this does NOT match the daemon "appstored" (lowercase).
+// Only this process can present the authorization password sheet; the daemons
+// (appstored) are UI-less and fail to present it (AMS error 10 in-process / 5
+// remote). We relay the dialog here for presentation.
+static BOOL ARIsAppStoreUI(void) {
+    const char *n = getprogname() ?: "";
+    return strstr(n, "AppStore") != NULL;
+}
+
+// authDialog: present the kind=authorization password sheet by relaying it from
+// appstored (where buyProduct runs but cannot present) to the App Store UI app
+// (which can). Opt-in; the tunnel script sets it true alongside MESCAL=on.
+static BOOL ARAuthDialogRelay(void) {
+    static BOOL loaded = NO, on = NO;
+    if (!loaded) { on = [ARConfigDict()[@"authDialog"] boolValue]; loaded = YES; }
+    return on;
 }
 
 // mescalBridgeURL pref, else the anisette host with port 6975.
@@ -1504,11 +1551,10 @@ static id hooked_baaAllHeadersOpts(id self, SEL _cmd, NSUInteger opts) {
 
 static BOOL hooked_isStrongDeviceIdentitySupported(id self, SEL _cmd) {
     if (ARStrongAttestation()) {
-        BOOL v = orig_isStrongDeviceIdentitySupported
-                     ? orig_isStrongDeviceIdentitySupported(self, _cmd)
-                     : NO;
-        ar_log(@"isStrongDeviceIdentitySupported → %d (attestationMode=strong)", (int)v);
-        return v;
+        // Strong mode: the guest has no native SEP strong-DI, but we inject a real
+        // phone-SEP BAA, so force YES to make the system build+send the BAA attestation.
+        ar_log(@"isStrongDeviceIdentitySupported → 1 (attestationMode=strong, forced)");
+        return YES;
     }
     if (ARDisableStrongDI()) {
         ar_log(@"isStrongDeviceIdentitySupported → NO (legacy)");
@@ -1523,6 +1569,11 @@ static BOOL hooked_isStrongDeviceIdentitySupported(id self, SEL _cmd) {
 
 static void hooked_shouldExcludeBAA(id self, SEL _cmd, id process, id host, id completion) {
     ar_log(@"_shouldExcludeBAAForProcessName:%@ requestHostName:%@", process, host);
+    if (ARStrongAttestation()) {
+        ar_log(@"_shouldExcludeBAA → NO (attestationMode=strong, keep phone BAA)");
+        if (completion) ARCallBlockBoolErr(completion, NO, nil);
+        return;
+    }
     if (ARDisableStrongDI()) {
         ar_log(@"_shouldExcludeBAA → YES (disableStrongDeviceIdentity)");
         if (completion) ARCallBlockBoolErr(completion, YES, nil);
@@ -1645,12 +1696,40 @@ static NSString *hooked_presentingSceneBundleIdentifier(id self, SEL _cmd) {
     return @"com.apple.AppStore";
 }
 
+// "remote": redirect -[AMSPaymentSheetTask _performInProcessTask] to _performRemoteTask
+// so the daemon hands presentation to the foreground UI app instead of drawing the sheet
+// in-process (where ServicesPaymentAngel never launches on this guest). Both are (id)(id,SEL).
+static IMP orig_performInProcessTask = NULL;
+static id hooked_performInProcessTask(id self, SEL _cmd) {
+    (void)_cmd;
+    @try {
+        SEL remoteSel = NSSelectorFromString(@"_performRemoteTask");
+        if ([self respondsToSelector:remoteSel]) {
+            ar_log(@"payment sheet fix: remote — _performInProcessTask -> _performRemoteTask");
+            return ((id (*)(id, SEL))objc_msgSend)(self, remoteSel);
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_performInProcessTask ? ((id (*)(id, SEL))orig_performInProcessTask)(self, _cmd) : nil;
+}
+
 static BOOL gPaymentSheetHooked = NO;
 static void ARInstallPaymentSheetFix(void) {
     if (gPaymentSheetHooked) return;
     Class ps = NSClassFromString(@"AMSPaymentSheetTask");
     if (!ps) return;                       // AppleMediaServices not loaded yet
     gPaymentSheetHooked = YES;
+
+    if (ARPaymentFixRemote()) {
+        SEL ip = NSSelectorFromString(@"_performInProcessTask");
+        if ([ps instancesRespondToSelector:ip] &&
+            ARReplaceInstanceMethod(ps, ip, (IMP)hooked_performInProcessTask, &orig_performInProcessTask))
+            ar_log(@"payment sheet fix: remote — redirected _performInProcessTask to _performRemoteTask");
+        else {
+            ar_log(@"payment sheet fix: remote — _performInProcessTask not found; no redirect");
+            gPaymentSheetHooked = NO;      // allow retry when the method appears
+        }
+        return;
+    }
 
     int pinned = 0;
     const char *decision[] = { "_computeShouldUseSPKPaymentSheet", "usingSPKPaymentSheet",
@@ -1960,11 +2039,275 @@ static id hooked_amsDataTask6(id self, SEL _cmd, id request, id a, id b, id comp
 // Hook it and log any decoded dict carrying buyProduct keys — this catches the
 // verdict no matter which networking stack (AMSURLSession / NSURLSession / other)
 // delivered it. (The resident Frida bridge used the same point.)
+// appstored side of the authorization-dialog relay. When buyProduct returns a
+// dialog dict with kind=authorization (the "Enter the password…" sheet the daemon
+// cannot present), POST its text + okButtonAction.buyParams to the bridge so the
+// App Store UI app can present it. Deduped on buyParams so the repeated plist
+// decodes for one reply relay only once.
+static NSString *gLastRelayedAuthParams = nil;
+
+// M3 (buyProduct resubmit): once the user types the password, the bridge turns it
+// into purchase credentials (GrandSlam PET / passwordToken + dsid) and publishes
+// them under /v1/authdialog/answer. appstored caches them here and injects them as
+// X-Token / X-Dsid / iCloud-DSID onto the next (SAP-signed) buyProduct so the store
+// authorizes the purchase and returns the songList. Mirrors store_auth.buy_product.
+static NSString *gAuthToken = nil;   // PET or passwordToken -> X-Token
+static NSString *gAuthDsid  = nil;   // dsPersonId / adsid    -> X-Dsid / iCloud-DSID
+static long gAuthWaitingId  = -1;    // dialog id a waiter is already polling for
+static NSString *gAfds = nil;          // SEP-attested afds (hex) minted on the phone
+static NSString *gDlgBuyParams = nil;  // okButtonAction.buyParams from the auth dialog
+static BOOL gBuySpoof16 = NO;        // iOS-16 store-flow spoof on buyProduct (OFF = native iOS-27 flow)
+static BOOL gAfdsMinting = NO;
+
+// B/M3 phase-2b: drive the native AMSAuthenticateTask ourselves with the captured
+// raw password. The native chain never self-starts on the guest (appstored can't
+// present the dialog), so we construct the task, feed it the password, run its
+// GrandSlam authentication (via akd), and log the resulting credential (editToken /
+// authenticationResults / serverResponse) + any error, to learn how to attach it
+// to buyProduct. One shot per process (reset on error so a retry can run).
+static BOOL gDroveNativeAuth = NO;
+static id gNAuthTask = nil;      // strong refs: keep the task + promise alive
+static id gNAuthPromise = nil;
+static id gNAuthResult = nil;    // captured AMSAuthenticateResult instance (see init hook)
+
+// Log an object's class + method list (to discover the right result accessor).
+static void ARLogMethods(id obj, NSString *tag) {
+    if (!obj) { ar_log(@"NAUTH %@ = <nil>", tag); return; }
+    Class c = [obj class];
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    NSMutableArray *names = [NSMutableArray array];
+    for (unsigned i = 0; i < n; i++) [names addObject:NSStringFromSelector(method_getName(ms[i]))];
+    if (ms) free(ms);
+    ar_log(@"NAUTH %@ class=%@ methods=[%@]", tag, NSStringFromClass(c),
+           [names componentsJoinedByString:@" "]);
+}
+
+static void ARDriveNativeAuth(NSString *password) {
+    @synchronized (@"ARAuthWait") { if (gDroveNativeAuth) return; gDroveNativeAuth = YES; }
+    @try {
+        Class taskCls = NSClassFromString(@"AMSAuthenticateTask");
+        if (!taskCls) {
+            ar_log(@"NAUTH AMSAuthenticateTask absent");
+            @synchronized (@"ARAuthWait") { gDroveNativeAuth = NO; }
+            return;
+        }
+        Class optCls = NSClassFromString(@"AMSAuthenticateOptions");
+        id opts = optCls ? [[optCls alloc] init] : nil;
+        id task = ((id (*)(id, SEL))objc_msgSend)([taskCls alloc], NSSelectorFromString(@"init"));
+        if (opts) { @try { [task setValue:opts forKey:@"options"]; } @catch (__unused NSException *e) {} }
+        @try { [task setValue:password forKey:@"rawPassword"]; } @catch (__unused NSException *e) {}
+        @try { [task setValue:password forKey:@"password"]; } @catch (__unused NSException *e) {}
+        id acct = nil; @try { acct = [task valueForKey:@"account"]; } @catch (__unused NSException *e) {}
+        ar_log(@"NAUTH driving AMSAuthenticateTask pw=%@ opts=%@ account=%@",
+               password.length ? @"<set>" : @"<nil>", opts ? @"yes" : @"no",
+               acct ? NSStringFromClass([acct class]) : @"<nil>");
+        // Keep the task + promise alive across the async native authentication.
+        gNAuthTask = task;
+        id promise = ((id (*)(id, SEL))objc_msgSend)(task, NSSelectorFromString(@"performAuthentication"));
+        gNAuthPromise = promise;
+        if (!promise) { ar_log(@"NAUTH performAuthentication -> nil promise"); return; }
+        ar_log(@"NAUTH performAuthentication started; awaiting native verify");
+        // Completion observer. The result/error are PAC-signed object pointers under
+        // ARM64e; ARC retaining them at block entry crashed. Mark the params
+        // __unsafe_unretained (no retain) and do NOT dereference them — just note
+        // completion. The task internally applies the verified account.
+        id (^doneBlock)(__unsafe_unretained id, __unsafe_unretained id) =
+            ^id(__unsafe_unretained id result, __unsafe_unretained id error) {
+                (void)result; (void)error;   // params are PAC-signed; don't touch them
+                @synchronized (@"ARAuthWait") { gDroveNativeAuth = NO; }
+                // Read the outcome from the promise (properly-authenticated pointers),
+                // not from the crashing block params.
+                @try {
+                    id res = nil, err = nil;
+                    SEL rSel = NSSelectorFromString(@"result");
+                    SEL eSel = NSSelectorFromString(@"error");
+                    if ([gNAuthPromise respondsToSelector:rSel])
+                        res = ((id (*)(id, SEL))objc_msgSend)(gNAuthPromise, rSel);
+                    if ([gNAuthPromise respondsToSelector:eSel])
+                        err = ((id (*)(id, SEL))objc_msgSend)(gNAuthPromise, eSel);
+                    ar_log(@"NAUTH completed result=%@ error=%@",
+                           res ? NSStringFromClass([res class]) : @"<nil>",
+                           err ? ARDescribeObj(err) : @"<nil>");
+                    if (res) {
+                        for (NSString *k in @[@"editToken", @"authenticationResults",
+                                              @"serverResponse", @"authKitUpdateResult", @"account"]) {
+                            id v = nil; @try { v = [res valueForKey:k]; } @catch (__unused NSException *e) {}
+                            if (v) {
+                                NSString *d = ARDescribeObj(v);
+                                ar_log(@"NAUTH result.%@ (len=%lu) = %@", k,
+                                       (unsigned long)[[v description] length],
+                                       d.length > 400 ? [d substringToIndex:400] : d);
+                            }
+                        }
+                    }
+                    if (!res) {
+                        // Didn't find the result via -result: introspect to learn the
+                        // right accessor (and check the task's own resultPromise).
+                        ARLogMethods(gNAuthPromise, @"promise");
+                        id rp = nil;
+                        @try { rp = [gNAuthTask valueForKey:@"resultPromise"]; } @catch (__unused NSException *e) {}
+                        ARLogMethods(rp, @"task.resultPromise");
+                    }
+                    // The AMSAuthenticateResult captured at init (authenticated self):
+                    // read the credential fields safely by messaging it.
+                    if (gNAuthResult) {
+                        for (NSString *k in @[@"editToken", @"authenticationResults",
+                                              @"serverResponse", @"authKitUpdateResult"]) {
+                            id v = nil; @try { v = [gNAuthResult valueForKey:k]; } @catch (__unused NSException *e) {}
+                            if (v) {
+                                NSString *d = ARDescribeObj(v);
+                                ar_log(@"NAUTH captured.%@ (len=%lu) = %@", k,
+                                       (unsigned long)[[v description] length],
+                                       d.length > 500 ? [d substringToIndex:500] : d);
+                            } else {
+                                ar_log(@"NAUTH captured.%@ = <nil>", k);
+                            }
+                        }
+                    } else {
+                        ar_log(@"NAUTH no captured AMSAuthenticateResult (init hook didn't fire)");
+                    }
+                    // The real buyProduct credential: serverResponse.passwordToken
+                    // (a short ~32-char token), NOT the 523-char GrandSlam PET. Cache
+                    // it as the token the buyProduct injection (X-Token) will use.
+                    @try {
+                        id sr = gNAuthResult ? [gNAuthResult valueForKey:@"serverResponse"] : nil;
+                        if ([sr isKindOfClass:[NSDictionary class]]) {
+                            NSString *pt = [sr[@"passwordToken"] isKindOfClass:[NSString class]] ? sr[@"passwordToken"] : nil;
+                            NSString *ds = [sr[@"dsPersonId"] isKindOfClass:[NSString class]] ? sr[@"dsPersonId"] : nil;
+                            if (pt.length) {
+                                @synchronized (@"ARAuthWait") { gAuthToken = [pt copy]; if (ds.length) gAuthDsid = [ds copy]; }
+                                ar_log(@"AUTHZ native passwordToken cached (len=%lu dsPersonId=%@) — retap Get to resubmit",
+                                       (unsigned long)pt.length, ds ?: @"(none)");
+                            } else {
+                                ar_log(@"AUTHZ serverResponse has no passwordToken");
+                            }
+                        }
+                    } @catch (__unused NSException *e) {}
+                } @catch (__unused NSException *e) { ar_log(@"NAUTH result read threw"); }
+                return nil;
+            };
+        SEL thenSel = NSSelectorFromString(@"thenWithBinaryPromiseBlock:");
+        if ([promise respondsToSelector:thenSel])
+            ((void (*)(id, SEL, id))objc_msgSend)(promise, thenSel, doneBlock);
+        else
+            ar_log(@"NAUTH promise=%@ has no thenWithBinaryPromiseBlock:", NSStringFromClass([promise class]));
+    } @catch (__unused NSException *e) {
+        ar_log(@"NAUTH exception while driving");
+        @synchronized (@"ARAuthWait") { gDroveNativeAuth = NO; }
+    }
+}
+
+// Poll the bridge for the authorize result of a relayed dialog, then cache the
+// token. Runs once per dialog id, off the main thread. On needs_2fa / error /
+// timeout it just stops (the token stays unset, so no injection happens).
+static void ARWaitAuthorize(long dialogId) {
+    @synchronized (@"ARAuthWait") {
+        if (dialogId == gAuthWaitingId) return;   // already polling/handled this id
+        gAuthWaitingId = dialogId;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *base = ARMescalBaseURL();
+        for (int i = 0; i < 90; i++) {            // ~150s at 1.7s cadence
+            @try {
+                NSInteger status = -1;
+                NSString *u = [base stringByAppendingFormat:@"/v1/authdialog/answer?id=%ld", dialogId];
+                NSData *r = ARHTTPGet(u, &status);
+                if (status == 200 && r) {
+                    id j = [NSJSONSerialization JSONObjectWithData:r options:0 error:NULL];
+                    // B-2b: as soon as the raw password is relayed, drive the native
+                    // AMSAuthenticateTask with it (one shot, guarded inside).
+                    id ans = [j isKindOfClass:[NSDictionary class]] ? j[@"answer"] : nil;
+                    if ([ans isKindOfClass:[NSDictionary class]] && ![ans[@"cancelled"] boolValue]) {
+                        NSString *rawpw = [ans[@"password"] isKindOfClass:[NSString class]] ? ans[@"password"] : nil;
+                        if (rawpw.length && ![rawpw isEqualToString:@"<set>"]) ARDriveNativeAuth(rawpw);
+                    }
+                    id auth = [j isKindOfClass:[NSDictionary class]] ? j[@"auth"] : nil;
+                    if ([auth isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *a = auth;
+                        if ([a[@"authorized"] boolValue]) {
+                            NSString *tok = [a[@"passwordToken"] isKindOfClass:[NSString class]] ? a[@"passwordToken"] : nil;
+                            NSString *ds  = [a[@"dsid"] isKindOfClass:[NSString class]] ? a[@"dsid"] : nil;
+                            @synchronized (@"ARAuthWait") { gAuthToken = [tok copy]; gAuthDsid = [ds copy]; }
+                            ar_log(@"AUTHZ id=%ld token cached (len=%lu dsid=%@ how=%@) — retap Get to resubmit",
+                                   dialogId, (unsigned long)tok.length, ds ?: @"", a[@"how"] ?: @"");
+                            return;
+                        }
+                        if ([a[@"needs_2fa"] boolValue]) { ar_log(@"AUTHZ id=%ld needs 2FA", dialogId); return; }
+                        id err = a[@"error"];
+                        if ([err isKindOfClass:[NSString class]]) { ar_log(@"AUTHZ id=%ld error: %@", dialogId, err); return; }
+                    }
+                }
+            } @catch (__unused NSException *e) {}
+            [NSThread sleepForTimeInterval:1.7];
+        }
+        ar_log(@"AUTHZ id=%ld timed out waiting for authorize", dialogId);
+    });
+}
+
+static void ARRelayAuthDialog(id dialogObj) {
+    @try {
+        if (!ARAuthDialogRelay()) return;
+        if (![dialogObj isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary *dlg = dialogObj;
+        NSString *kind = dlg[@"kind"];
+        if (![kind isKindOfClass:[NSString class]] ||
+            [kind caseInsensitiveCompare:@"authorization"] != NSOrderedSame) return;
+
+        NSDictionary *ok = [dlg[@"okButtonAction"] isKindOfClass:[NSDictionary class]]
+                               ? dlg[@"okButtonAction"] : nil;
+        NSString *buyParams = [ok[@"buyParams"] isKindOfClass:[NSString class]] ? ok[@"buyParams"] : @"";
+        NSString *buyURL    = [ok[@"url"] isKindOfClass:[NSString class]] ? ok[@"url"] : @"";
+
+        @synchronized (@"ARAuthRelay") {
+            gDlgBuyParams = [buyParams copy];   // confirmed buyParams for the afds resubmit
+            if (buyParams.length && [buyParams isEqualToString:gLastRelayedAuthParams]) return;
+            gLastRelayedAuthParams = [buyParams copy];
+        }
+
+        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+        payload[@"kind"]        = @"authorization";
+        payload[@"message"]     = dlg[@"message"]     ?: @"";
+        payload[@"explanation"] = dlg[@"explanation"] ?: @"";
+        payload[@"okButtonString"]     = dlg[@"okButtonString"]     ?: @"OK";
+        payload[@"cancelButtonString"] = dlg[@"cancelButtonString"] ?: @"Cancel";
+        payload[@"buyParams"]   = buyParams;
+        payload[@"buyURL"]      = buyURL;
+        payload[@"ts"]          = @((long)[[NSDate date] timeIntervalSince1970]);
+
+        NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
+        if (!body) return;
+        NSInteger status = -1;
+        NSString *url = [ARMescalBaseURL() stringByAppendingString:@"/v1/authdialog/pending"];
+        NSData *resp = ARHTTPPost(url, @{@"Content-Type": @"application/json"}, body, &status);
+        ar_log(@"AUTHDLG relay -> bridge status=%ld buyParams=%luB", (long)status,
+               (unsigned long)buyParams.length);
+        // M3: learn the dialog id the bridge assigned, then wait for it to authorize
+        // the typed password and cache the token for the buyProduct resubmit.
+        long did = -1;
+        if (status == 200 && resp) {
+            id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+            if ([j isKindOfClass:[NSDictionary class]] &&
+                [j[@"id"] respondsToSelector:@selector(longValue)])
+                did = [j[@"id"] longValue];
+        }
+        if (did > 0) ARWaitAuthorize(did);
+    } @catch (__unused NSException *e) {}
+}
+
 static IMP orig_plistWithData = NULL;
 static id hooked_plistWithData(Class self, SEL _cmd, id data, NSUInteger opts, void *fmt, NSError **err) {
     id result = orig_plistWithData
         ? ((id (*)(Class, SEL, id, NSUInteger, void *, NSError **))orig_plistWithData)(self, _cmd, data, opts, fmt, err)
         : nil;
+    // Re-entrancy guard. Our inspection below calls ARConfigDict()/ARRelayAuthDialog(),
+    // which read the config plist via +[NSDictionary dictionaryWithContentsOfFile:] ->
+    // this very hooked +[NSPropertyListSerialization propertyListWithData:...]. Without
+    // the guard that recurses until the stack overflows (observed crashing itunesstored
+    // during ARInstallHooks). When re-entered, just return the parsed result.
+    static __thread int inPlistHook = 0;
+    if (inPlistHook) return result;
+    inPlistHook = 1;
     @try {
         if ([result isKindOfClass:[NSDictionary class]]) {
             NSDictionary *d = result;
@@ -1974,8 +2317,13 @@ static id hooked_plistWithData(Class self, SEL _cmd, id data, NSUInteger opts, v
                 if (s.length > 2200) s = [s substringToIndex:2200];
                 ar_log(@"BUY [plist] %@", s);
             }
+            // Relay a kind=authorization password dialog to the App Store UI app.
+            // appstored (here) gets the dialog but is UI-less and cannot present it;
+            // the UI app polls /v1/authdialog/current and shows the sheet. Opt-in.
+            ARRelayAuthDialog(d[@"dialog"]);
         }
     } @catch (__unused NSException *e) {}
+    inPlistHook = 0;
     return result;
 }
 
@@ -1986,6 +2334,7 @@ static id hooked_plistWithData(Class self, SEL _cmd, id data, NSUInteger opts, v
 // anisette2) and return those headers. Other types fall through to the original.
 static IMP orig_amsAnisetteHeaders = NULL;
 static id hooked_amsAnisetteHeaders(Class self, SEL _cmd, id req, id account, long type) {
+    id result = nil;
     @try {
         if (type == 2) {
             NSString *url = ARRequestURL(req) ?: @"";
@@ -2000,16 +2349,26 @@ static id hooked_amsAnisetteHeaders(Class self, SEL _cmd, id req, id account, lo
                     if ([hdrs isKindOfClass:[NSDictionary class]] && [(NSDictionary *)hdrs count] > 0) {
                         ar_log(@"anisette2 (AMD) type=2 url=%@ -> injected %lu header(s)",
                                url, (unsigned long)[(NSDictionary *)hdrs count]);
-                        return hdrs;
+                        result = hdrs;
                     }
                 }
             }
-            ar_log(@"anisette2 (AMD) type=2 relay failed status=%ld — falling back to local", (long)status);
+            if (!result)
+                ar_log(@"anisette2 (AMD) type=2 relay failed status=%ld — falling back to local", (long)status);
         }
     } @catch (__unused NSException *e) {}
-    return orig_amsAnisetteHeaders
-        ? ((id (*)(Class, SEL, id, id, long))orig_amsAnisetteHeaders)(self, _cmd, req, account, type)
-        : nil;
+    if (!result)
+        result = orig_amsAnisetteHeaders
+            ? ((id (*)(Class, SEL, id, id, long))orig_amsAnisetteHeaders)(self, _cmd, req, account, type)
+            : nil;
+    // M3: inject the cached purchase credential onto buyProduct requests so the
+    // store authorizes the (SAP-signed) resubmit and returns the songList. These
+    // are added to whatever anisette headers AMS already attaches to the request.
+    // Do NOT overwrite X-Token here. X-Token must stay the store SESSION token (mz_at)
+    // that appstored sets; overwriting it with the passwordToken makes the server lose
+    // the session -> "Sign in with Apple Account". The passwordToken goes in the
+    // buyProduct BODY (hooked_setHTTPBody), and X-Apple-TID-Action is set there too.
+    return result;
 }
 
 static void ARInstallAMSAnisette(void) {
@@ -2018,6 +2377,555 @@ static void ARInstallAMSAnisette(void) {
     if (!amsAni) return;                    // AppleMediaServices not loaded yet
     ARReplaceClassMethod(amsAni, NSSelectorFromString(@"_headersForRequest:account:type:"),
                          (IMP)hooked_amsAnisetteHeaders, &orig_amsAnisetteHeaders);
+}
+
+#pragma mark - App Store UI: present the authorization password sheet
+
+// App Store UI side of the authorization-dialog relay. This process (AppStore)
+// polls the bridge for a pending kind=authorization dialog and presents a native
+// password prompt — the thing appstored (UI-less) cannot do. All UIKit is called
+// through the ObjC runtime so the dylib takes NO UIKit load dependency (it must
+// still load cleanly in akd/accountsd/appstored, which have no UIKit).
+
+static long gLastShownAuthId = -1;
+static BOOL gAuthPresenting = NO;
+
+// Find the topmost presented view controller of the app's key window.
+static id ARTopViewController(void) {
+    Class appCls = NSClassFromString(@"UIApplication");
+    if (!appCls) return nil;
+    id app = ((id (*)(id, SEL))objc_msgSend)(appCls, @selector(sharedApplication));
+    if (!app) return nil;
+    id keyWindow = nil;
+    @try {
+        id windows = ((id (*)(id, SEL))objc_msgSend)(app, @selector(windows));
+        if ([windows isKindOfClass:[NSArray class]]) {
+            for (id w in (NSArray *)windows) {
+                if (((BOOL (*)(id, SEL))objc_msgSend)(w, @selector(isKeyWindow))) { keyWindow = w; break; }
+            }
+            if (!keyWindow && [(NSArray *)windows count]) keyWindow = [(NSArray *)windows firstObject];
+        }
+    } @catch (__unused NSException *e) {}
+    if (!keyWindow && [app respondsToSelector:@selector(keyWindow)])
+        keyWindow = ((id (*)(id, SEL))objc_msgSend)(app, @selector(keyWindow));
+    if (!keyWindow) return nil;
+    id top = ((id (*)(id, SEL))objc_msgSend)(keyWindow, @selector(rootViewController));
+    while (top) {
+        id presented = ((id (*)(id, SEL))objc_msgSend)(top, @selector(presentedViewController));
+        if (!presented) break;
+        top = presented;
+    }
+    return top;
+}
+
+// POST the user's answer (password, or cancelled) back to the bridge.
+static void ARSubmitAuthAnswer(long dialogId, NSString *password, BOOL cancelled) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSMutableDictionary *p = [NSMutableDictionary dictionary];
+            p[@"id"] = @(dialogId);
+            p[@"cancelled"] = @(cancelled);
+            if (!cancelled && password) p[@"password"] = password;
+            NSData *body = [NSJSONSerialization dataWithJSONObject:p options:0 error:NULL];
+            NSInteger status = -1;
+            ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/authdialog/submit"],
+                       @{@"Content-Type": @"application/json"}, body, &status);
+            ar_log(@"AUTHDLG submit id=%ld cancelled=%d -> status=%ld",
+                   dialogId, cancelled, (long)status);
+        } @catch (__unused NSException *e) {}
+    });
+}
+
+// Build and present the password UIAlertController on the main thread.
+static void ARPresentAuthDialog(NSDictionary *dlg) {
+    Class ACCls = NSClassFromString(@"UIAlertController");
+    Class AACls = NSClassFromString(@"UIAlertAction");
+    if (!ACCls || !AACls) { ar_log(@"AUTHDLG present: UIKit classes missing"); return; }
+    id top = ARTopViewController();
+    if (!top) { ar_log(@"AUTHDLG present: no top view controller yet"); gAuthPresenting = NO; return; }
+
+    long dialogId = [dlg[@"id"] respondsToSelector:@selector(longValue)] ? [dlg[@"id"] longValue] : -1;
+    NSString *title = [dlg[@"message"] isKindOfClass:[NSString class]] ? dlg[@"message"] : @"Sign In Required";
+    NSString *msg   = [dlg[@"explanation"] isKindOfClass:[NSString class]] ? dlg[@"explanation"] : @"";
+    msg = [msg stringByReplacingOccurrencesOfString:@"%%appleId%%" withString:@"your Apple Account"];
+    NSString *okStr = [dlg[@"okButtonString"] isKindOfClass:[NSString class]] ? dlg[@"okButtonString"] : @"OK";
+    NSString *cxStr = [dlg[@"cancelButtonString"] isKindOfClass:[NSString class]] ? dlg[@"cancelButtonString"] : @"Cancel";
+
+    // alertControllerWithTitle:message:preferredStyle: (UIAlertControllerStyleAlert = 1)
+    id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+        ACCls, @selector(alertControllerWithTitle:message:preferredStyle:), title, msg, (NSInteger)1);
+
+    // Secure password text field.
+    void (^tfConfig)(id) = ^(id tf) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(tf, @selector(setSecureTextEntry:), YES);
+        ((void (*)(id, SEL, id))objc_msgSend)(tf, @selector(setPlaceholder:), @"Password");
+    };
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, @selector(addTextFieldWithConfigurationHandler:), tfConfig);
+
+    // OK action (UIAlertActionStyleDefault = 0) — read the typed password, submit.
+    __weak id weakAlert = alert;
+    void (^okHandler)(id) = ^(id action) {
+        (void)action;
+        NSString *pw = nil;
+        id strongAlert = weakAlert;
+        @try {
+            id tfs = strongAlert ? ((id (*)(id, SEL))objc_msgSend)(strongAlert, @selector(textFields)) : nil;
+            if ([tfs isKindOfClass:[NSArray class]] && [(NSArray *)tfs count]) {
+                id tf0 = [(NSArray *)tfs firstObject];
+                pw = ((id (*)(id, SEL))objc_msgSend)(tf0, @selector(text));
+            }
+        } @catch (__unused NSException *e) {}
+        gAuthPresenting = NO;
+        ARSubmitAuthAnswer(dialogId, pw, NO);
+    };
+    id okAction = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+        AACls, @selector(actionWithTitle:style:handler:), okStr, (NSInteger)0, okHandler);
+
+    // Cancel action (UIAlertActionStyleCancel = 2).
+    void (^cxHandler)(id) = ^(id action) {
+        (void)action;
+        gAuthPresenting = NO;
+        ARSubmitAuthAnswer(dialogId, nil, YES);
+    };
+    id cxAction = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+        AACls, @selector(actionWithTitle:style:handler:), cxStr, (NSInteger)2, cxHandler);
+
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, @selector(addAction:), okAction);
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, @selector(addAction:), cxAction);
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+        top, @selector(presentViewController:animated:completion:), alert, YES, (id)nil);
+    ar_log(@"AUTHDLG present: showing password sheet id=%ld on %@", dialogId, NSStringFromClass([top class]));
+}
+
+// Poll the bridge once for a pending dialog (runs off the main thread).
+static void ARPollAuthDialog(void) {
+    @try {
+        NSInteger status = -1;
+        NSData *resp = ARHTTPGet([ARMescalBaseURL() stringByAppendingString:@"/v1/authdialog/current"], &status);
+        if (status != 200 || !resp) return;
+        id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+        if (![j isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary *d = j;
+        if (![d[@"kind"] isKindOfClass:[NSString class]] ||
+            [d[@"kind"] caseInsensitiveCompare:@"authorization"] != NSOrderedSame) return;
+        long dialogId = [d[@"id"] respondsToSelector:@selector(longValue)] ? [d[@"id"] longValue] : -1;
+        if (dialogId < 0 || dialogId == gLastShownAuthId) return;
+        if (gAuthPresenting) return;
+        gLastShownAuthId = dialogId;
+        gAuthPresenting = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ ARPresentAuthDialog(d); });
+    } @catch (__unused NSException *e) {}
+}
+
+static dispatch_source_t gAuthPollTimer = NULL;
+static void ARInstallAuthDialogPresenter(void) {
+    if (gAuthPollTimer) return;
+    if (!ARIsAppStoreUI() || !ARAuthDialogRelay()) return;
+    dispatch_queue_t q = dispatch_queue_create("com.vphone.authdlg.poll", DISPATCH_QUEUE_SERIAL);
+    gAuthPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(gAuthPollTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                              (uint64_t)(1.2 * NSEC_PER_SEC), (uint64_t)(0.3 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(gAuthPollTimer, ^{ ARPollAuthDialog(); });
+    dispatch_resume(gAuthPollTimer);
+    ar_log(@"AUTHDLG presenter installed — polling %@/v1/authdialog/current", ARMescalBaseURL());
+}
+
+// --- B/M3 instrumentation: learn the native authenticate chain's runtime API ---
+// buyProduct's authorization is resolved by ISStoreAuthenticateOperation ->
+// AMSAuthenticateTask -> AKAppleIDAuthenticationController, which turn the typed
+// password into the credential the store accepts (NOT the raw GrandSlam PET). We
+// can't hook what we can't see, so dump these classes' methods/properties once.
+static void ARDumpClassAPI(NSString *clsName) {
+    Class c = NSClassFromString(clsName);
+    if (!c) { ar_log(@"AUTHAPI %@ = (absent)", clsName); return; }
+    unsigned int n = 0, pn = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    NSMutableArray *names = [NSMutableArray array];
+    for (unsigned i = 0; i < n; i++) [names addObject:NSStringFromSelector(method_getName(ms[i]))];
+    if (ms) free(ms);
+    objc_property_t *ps = class_copyPropertyList(c, &pn);
+    NSMutableArray *props = [NSMutableArray array];
+    for (unsigned i = 0; i < pn; i++) [props addObject:@(property_getName(ps[i]))];
+    if (ps) free(ps);
+    ar_log(@"AUTHAPI %@ (%u m) methods=[%@] props=[%@]", clsName, n,
+           [names componentsJoinedByString:@" "], [props componentsJoinedByString:@" "]);
+}
+
+// List loaded class names containing a substring (to find the kbsync generator).
+static void ARListClassesMatching(NSString *needle) {
+    unsigned int n = 0;
+    Class *list = objc_copyClassList(&n);
+    NSMutableArray *names = [NSMutableArray array];
+    for (unsigned i = 0; i < n; i++) {
+        const char *nm = class_getName(list[i]);
+        if (!nm) continue;
+        NSString *s = @(nm);
+        if ([s rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound)
+            [names addObject:s];
+    }
+    if (list) free(list);
+    ar_log(@"AUTHAPI classes~'%@' (%lu) = [%@]", needle, (unsigned long)names.count,
+           [names componentsJoinedByString:@" "]);
+}
+
+static void ARDumpAuthClasses(void) {
+    static BOOL done = NO;
+    if (done) return;
+    if (!NSClassFromString(@"AMSAuthenticateTask")) return;   // AMS not loaded yet; retry later
+    done = YES;
+    ARListClassesMatching(@"keybag");
+    ARListClassesMatching(@"kbsync");
+    ARListClassesMatching(@"KeyBagSync");
+    NSArray *cls = @[@"AMSAuthenticateTask", @"AMSAuthenticateTaskCoordinator",
+                     @"AMSAuthenticateRequest", @"AMSAuthenticateResult", @"AMSAuthenticateOptions",
+                     @"AMSUIAuthenticateTask", @"AMSUIAuthenticateTaskCoordinator",
+                     @"AMSHandleDialogResultTask", @"AMSFinanceAuthenticateResponse",
+                     @"AMSDialogResult", @"AMSDialog", @"AMSDialogContext",
+                     @"AKAppleIDAuthenticationController", @"ISStoreAuthenticateOperation",
+                     @"ISStoreAuthenticationChallenge",
+                     @"AMSKeybag", @"SSKeybagRequest", @"SSVKeybagSyncRequest", @"CNMobileKeyBag"];
+    for (NSString *c in cls) ARDumpClassAPI(c);
+    ar_log(@"AUTHAPI dump complete");
+}
+
+// --- B/M3 phase-2a: observe the native authenticate chain to see if/where it
+// fires on the guest when buyProduct returns the authorization dialog. Observe
+// only (log + call orig). Keys read via KVC (they are declared properties). ---
+static IMP orig_amsAuthPerform = NULL;
+static id hooked_amsAuthPerform(id self, SEL _cmd) {
+    @try {
+        id rp = nil, pw = nil, alt = nil, ds = nil;
+        @try { rp = [self valueForKey:@"rawPassword"]; } @catch (__unused NSException *e) {}
+        @try { pw = [self valueForKey:@"password"]; } @catch (__unused NSException *e) {}
+        @try { alt = [self valueForKey:@"altDSID"]; } @catch (__unused NSException *e) {}
+        @try { ds = [self valueForKey:@"DSID"]; } @catch (__unused NSException *e) {}
+        ar_log(@"AUTHOBS AMSAuthenticateTask performAuthentication rawPassword=%@ password=%@ altDSID=%@ DSID=%@",
+               [rp isKindOfClass:[NSString class]] && [rp length] ? @"<set>" : @"<nil>",
+               [pw isKindOfClass:[NSString class]] && [pw length] ? @"<set>" : @"<nil>",
+               alt ?: @"", ds ?: @"");
+    } @catch (__unused NSException *e) {}
+    return orig_amsAuthPerform ? ((id (*)(id, SEL))orig_amsAuthPerform)(self, _cmd) : nil;
+}
+
+static IMP orig_amsFinancePerform = NULL;
+static id hooked_amsFinancePerform(id self, SEL _cmd, id taskInfo, id completion) {
+    @try { ar_log(@"AUTHOBS AMSFinanceAuthenticateResponse performWithTaskInfo: (dialog->authenticate entry)"); }
+    @catch (__unused NSException *e) {}
+    return orig_amsFinancePerform
+        ? ((id (*)(id, SEL, id, id))orig_amsFinancePerform)(self, _cmd, taskInfo, completion) : nil;
+}
+
+static IMP orig_amsCoordHandle = NULL;
+static id hooked_amsCoordHandle(id self, SEL _cmd, id req) {
+    @try { ar_log(@"AUTHOBS AMSAuthenticateTaskCoordinator handleRequest: fired"); }
+    @catch (__unused NSException *e) {}
+    return orig_amsCoordHandle ? ((id (*)(id, SEL, id))orig_amsCoordHandle)(self, _cmd, req) : nil;
+}
+
+static IMP orig_amsHandleDlgPerform = NULL;
+static id hooked_amsHandleDlgPerform(id self, SEL _cmd) {
+    @try {
+        id result = nil, tfv = nil, sel = nil;
+        @try { result = [self valueForKey:@"result"]; } @catch (__unused NSException *e) {}
+        @try { tfv = result ? [result valueForKey:@"textfieldValues"] : nil; } @catch (__unused NSException *e) {}
+        @try { sel = result ? [result valueForKey:@"selectedActionIdentifier"] : nil; } @catch (__unused NSException *e) {}
+        ar_log(@"AUTHOBS AMSHandleDialogResultTask perform selected=%@ textfieldValues=%@",
+               sel ?: @"<nil>",
+               [tfv respondsToSelector:@selector(count)] ? [NSString stringWithFormat:@"%lu field(s)", (unsigned long)[tfv count]] : @"<nil>");
+    } @catch (__unused NSException *e) {}
+    return orig_amsHandleDlgPerform ? ((id (*)(id, SEL))orig_amsHandleDlgPerform)(self, _cmd) : nil;
+}
+
+// -[AMSAuthenticateTask _finishWithVerifiedAccount:andAuthKitUpdateResult:] — the
+// success callback. Method args (not block params) are properly authenticated, so
+// we can read them safely (no PAC crash). Logs the verified account + the AuthKit
+// update result, which carries the refreshed credential/tokens.
+static IMP orig_amsFinishVerified = NULL;
+static id hooked_amsFinishVerified(id self, SEL _cmd, id account, id authKitUpdateResult) {
+    @try {
+        ar_log(@"NAUTH _finishWithVerifiedAccount account=%@",
+               account ? ARDescribeObj(account) : @"<nil>");
+        ar_log(@"NAUTH _finishWithVerifiedAccount authKitUpdateResult=%@",
+               authKitUpdateResult ? ARDescribeObj(authKitUpdateResult) : @"<nil>");
+    } @catch (__unused NSException *e) {}
+    // Regular (system-driven) flow: once the account verifies, the captured
+    // AMSAuthenticateResult.serverResponse carries the 32-char passwordToken the
+    // buyProduct needs. Cache it (same as the authDialog path) so the next buyProduct
+    // injection attaches it as the body passwordToken + X-Apple-TID-Action. No authDialog.
+    @try {
+        id sr = gNAuthResult ? [gNAuthResult valueForKey:@"serverResponse"] : nil;
+        if ([sr isKindOfClass:[NSDictionary class]]) {
+            NSString *pt = [sr[@"passwordToken"] isKindOfClass:[NSString class]] ? sr[@"passwordToken"] : nil;
+            NSString *ds = [sr[@"dsPersonId"] isKindOfClass:[NSString class]] ? sr[@"dsPersonId"]
+                           : ([sr[@"altDsid"] isKindOfClass:[NSString class]] ? sr[@"altDsid"] : nil);
+            if (pt.length) {
+                @synchronized (@"ARAuthWait") { gAuthToken = [pt copy]; if (ds.length) gAuthDsid = [ds copy]; }
+                ar_log(@"AUTHZ native passwordToken cached from verified result (len=%lu) — buyProduct will carry it",
+                       (unsigned long)pt.length);
+            } else {
+                ar_log(@"AUTHZ verified result serverResponse has no passwordToken");
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_amsFinishVerified
+        ? ((id (*)(id, SEL, id, id))orig_amsFinishVerified)(self, _cmd, account, authKitUpdateResult) : nil;
+}
+
+// Capture the AMSAuthenticateResult at init (an authenticated self pointer we can
+// safely message afterwards) so we can read its editToken / authenticationResults —
+// which the promise never exposes via a getter and whose block param is PAC-signed.
+static IMP orig_authResultInit = NULL;
+static id hooked_authResultInit(id self, SEL _cmd, id account) {
+    id r = orig_authResultInit
+        ? ((id (*)(id, SEL, id))orig_authResultInit)(self, _cmd, account) : self;
+    @try { gNAuthResult = r; ar_log(@"NAUTH captured AMSAuthenticateResult instance"); }
+    @catch (__unused NSException *e) {}
+    return r;
+}
+
+// Capture the 32-char serverResponse.passwordToken at the moment the getter returns it
+// (the dict is populated here, not yet at _finishWithVerifiedAccount). Cache it into
+// gAuthToken so the next buyProduct injection attaches it (body passwordToken +
+// X-Apple-TID-Action). Regular system-driven flow — no authDialog needed.
+static IMP orig_authResultServerResponse = NULL;
+static id hooked_authResultServerResponse(id self, SEL _cmd) {
+    id sr = orig_authResultServerResponse
+        ? ((id (*)(id, SEL))orig_authResultServerResponse)(self, _cmd) : nil;
+    @try {
+        if ([sr isKindOfClass:[NSDictionary class]]) {
+            NSString *pt = [sr[@"passwordToken"] isKindOfClass:[NSString class]] ? sr[@"passwordToken"] : nil;
+            NSString *ds = [sr[@"dsPersonId"] isKindOfClass:[NSString class]] ? sr[@"dsPersonId"]
+                           : ([sr[@"altDsid"] isKindOfClass:[NSString class]] ? sr[@"altDsid"] : nil);
+            if (pt.length) {
+                @synchronized (@"ARAuthWait") { gAuthToken = [pt copy]; if (ds.length) gAuthDsid = [ds copy]; }
+                ar_log(@"AUTHZ passwordToken cached from serverResponse getter (len=%lu) — buyProduct will carry it",
+                       (unsigned long)pt.length);
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return sr;
+}
+
+static void ARInstallAuthObserve(void) {
+    static BOOL done = NO;
+    if (done) return;
+    Class t = NSClassFromString(@"AMSAuthenticateTask");
+    if (!t) return;                         // AMS not loaded yet; retry later
+    done = YES;
+    ARReplaceInstanceMethod(t, NSSelectorFromString(@"performAuthentication"),
+                            (IMP)hooked_amsAuthPerform, (IMP *)&orig_amsAuthPerform);
+    ARReplaceInstanceMethod(t, NSSelectorFromString(@"_finishWithVerifiedAccount:andAuthKitUpdateResult:"),
+                            (IMP)hooked_amsFinishVerified, (IMP *)&orig_amsFinishVerified);
+    Class rc = NSClassFromString(@"AMSAuthenticateResult");
+    if (rc) ARReplaceInstanceMethod(rc, NSSelectorFromString(@"initWithAccount:"),
+                                    (IMP)hooked_authResultInit, (IMP *)&orig_authResultInit);
+    if (rc) ARReplaceInstanceMethod(rc, NSSelectorFromString(@"serverResponse"),
+                                    (IMP)hooked_authResultServerResponse, (IMP *)&orig_authResultServerResponse);
+    Class fr = NSClassFromString(@"AMSFinanceAuthenticateResponse");
+    if (fr) ARReplaceInstanceMethod(fr, NSSelectorFromString(@"performWithTaskInfo:completionHandler:"),
+                                    (IMP)hooked_amsFinancePerform, (IMP *)&orig_amsFinancePerform);
+    Class co = NSClassFromString(@"AMSAuthenticateTaskCoordinator");
+    if (co) ARReplaceInstanceMethod(co, NSSelectorFromString(@"handleRequest:"),
+                                    (IMP)hooked_amsCoordHandle, (IMP *)&orig_amsCoordHandle);
+    Class hd = NSClassFromString(@"AMSHandleDialogResultTask");
+    if (hd) ARReplaceInstanceMethod(hd, NSSelectorFromString(@"perform"),
+                                    (IMP)hooked_amsHandleDlgPerform, (IMP *)&orig_amsHandleDlgPerform);
+    ar_log(@"AUTHOBS installed native authenticate observers");
+}
+
+// Mint the SEP-attested afds on the phone for THIS purchase context. The guest has
+// no SEP, so its own FDS generation fails; we capture the purchase bag/logKey/adamId
+// from the guest's AMSGenerateFDSTask and ask the phone (via the bridge) to mint the
+// afds with that context, then cache it for injection into the buyProduct body.
+static void ARMintAfds(NSString *bagJSON, NSString *logKey, NSString *adamId) {
+    @synchronized (@"ARAfds") { if (gAfds || gAfdsMinting) return; gAfdsMinting = YES; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSMutableDictionary *p = [NSMutableDictionary dictionary];
+            if (adamId.length)  p[@"adamId"]  = adamId;
+            if (logKey.length)  p[@"logKey"]  = logKey;
+            if (bagJSON.length) p[@"bag"]     = bagJSON;   // already-JSON string
+            NSData *body = [NSJSONSerialization dataWithJSONObject:p options:0 error:NULL];
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/afds/mint"],
+                                      @{@"Content-Type": @"application/json"}, body, &status);
+            NSString *afds = nil;
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    if ([j[@"ok"] boolValue] && [j[@"afds"] isKindOfClass:[NSString class]])
+                        afds = j[@"afds"];
+                    ar_log(@"AFDS mint -> ok=%@ bytes=%@ err=%@", j[@"ok"], j[@"bytes"], j[@"error"] ?: @"");
+                }
+            } else {
+                ar_log(@"AFDS mint HTTP status=%ld", (long)status);
+            }
+            @synchronized (@"ARAfds") { if (afds.length) gAfds = [afds copy]; gAfdsMinting = NO; }
+            if (afds.length) ar_log(@"AFDS cached (%lu hex) — retap Get to inject into buyProduct body",
+                                    (unsigned long)afds.length);
+        } @catch (__unused NSException *e) { @synchronized (@"ARAfds") { gAfdsMinting = NO; } }
+    });
+}
+
+// -[AMSGenerateFDSTask runTask]: capture the purchase bag/logKey/adamId the guest
+// uses, then mint the afds on the phone for that exact context (once).
+static IMP orig_fdsRunTask = NULL;
+static id hooked_fdsRunTask(id self, SEL _cmd) {
+    @try {
+        BOOL need = NO;
+        @synchronized (@"ARAfds") { need = (!gAfds && !gAfdsMinting); }
+        if (need) {
+            NSString *logKey = nil, *bagJSON = nil, *adamId = nil;
+            @try { id lk = [self valueForKey:@"logKey"]; if ([lk isKindOfClass:[NSString class]]) logKey = lk; }
+            @catch (__unused NSException *e) {}
+            @try {
+                id bag = [self valueForKey:@"bag"];
+                if ([bag isKindOfClass:[NSDictionary class]] && [NSJSONSerialization isValidJSONObject:bag]) {
+                    NSData *bd = [NSJSONSerialization dataWithJSONObject:bag options:0 error:NULL];
+                    if (bd) bagJSON = [[NSString alloc] initWithData:bd encoding:NSUTF8StringEncoding];
+                }
+            } @catch (__unused NSException *e) {}
+            if (logKey.length) {   // logKey like "BUY…/com.x:6473753684" -> trailing digits = adamId
+                NSRange c = [logKey rangeOfString:@":" options:NSBackwardsSearch];
+                if (c.location != NSNotFound) {
+                    NSString *tail = [logKey substringFromIndex:c.location + 1];
+                    if (tail.length) adamId = tail;
+                }
+            }
+            ar_log(@"AFDS ctx: logKey=%@ adamId=%@ bag=%@", logKey ?: @"", adamId ?: @"",
+                   bagJSON.length ? @"<json>" : @"<none>");
+            ARMintAfds(bagJSON, logKey, adamId);
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_fdsRunTask ? ((id (*)(id, SEL))orig_fdsRunTask)(self, _cmd) : nil;
+}
+
+// Hook the buyProduct REQUEST body. Observe-only until we have a minted afds; then
+// inject afds + the dialog's confirmed scalar buyParams + hasConfirmedPaymentSheet/
+// hasBeenAuthedForBuy/ageCheck into the plist body and set X-Apple-TID-Action:2 —
+// the recipe the real phone's authorized resubmit used (SEP afds, no password token).
+static IMP orig_setHTTPBody = NULL;
+static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
+    id newBody = body;
+    @try {
+        NSString *u = nil;
+        @try {
+            id url = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"URL"));
+            if ([url respondsToSelector:@selector(absoluteString)]) u = [url absoluteString];
+        } @catch (__unused NSException *e) {}
+        BOOL isBuy = u && ([u rangeOfString:@"buyProduct"].location != NSNotFound ||
+                           [u rangeOfString:@"MZBuy"].location != NSNotFound);
+        if (isBuy) {
+            NSData *d = [body isKindOfClass:[NSData class]] ? body : nil;
+            NSString *afds = nil, *dlg = nil;
+            @synchronized (@"ARAfds") { afds = gAfds; }
+            @synchronized (@"ARAuthRelay") { dlg = gDlgBuyParams; }
+            id dict = d ? [NSPropertyListSerialization propertyListWithData:d
+                              options:NSPropertyListMutableContainers format:NULL error:NULL] : nil;
+            if ([dict isKindOfClass:[NSDictionary class]] &&
+                [dict respondsToSelector:@selector(setObject:forKey:)]) {
+                NSMutableDictionary *m = dict;
+                // iOS-16 store-flow spoof: present as the phone (iPhone10,5 / iOS 16.7.16) so the
+                // server serves the afds+kbsync flow, NOT the iOS-27 buyTokens/privacy-pass flow
+                // that the iOS-16 phone cannot produce. Applied to EVERY buyProduct so even the
+                // first dialog is iOS-16. Drops the iOS-27-only privacy-pass keys.
+                if (gBuySpoof16) {
+                    m[@"hardwareModel"] = @"iPhone10,5";
+                    m[@"hardwareFamily"] = @"iPhone";
+                    m[@"osVersion"] = @"16.7.16";
+                    m[@"osBuildNumber"] = @"20H392";
+                    m[@"os"] = @"iOS";
+                    m[@"mtHardwareModel"] = @"iPhone10,5";
+                    m[@"mtHardwareFamily"] = @"iPhone";
+                    m[@"mtOsVersion"] = @"16.7.16";
+                    m[@"mtOsBuildNumber"] = @"20H392";
+                    m[@"mtOs"] = @"iOS";
+                    m[@"mtPlatformDisplayStyle"] = @"ios";
+                    [m removeObjectForKey:@"buyTokens"];
+                    [m removeObjectForKey:@"buySignatureTypes"];
+                    [m removeObjectForKey:@"publicInputComponents"];
+                    [m removeObjectForKey:@"ad-network"];
+                    m[@"ad-networks"] = @"(  )";
+                }
+                int overlaid = 0;
+                if (dlg.length) {
+                    for (NSString *pair in [dlg componentsSeparatedByString:@"&"]) {
+                        NSRange eq = [pair rangeOfString:@"="];
+                        if (eq.location == NSNotFound) continue;
+                        NSString *k = [pair substringToIndex:eq.location];
+                        NSString *v = [pair substringFromIndex:eq.location + 1];
+                        k = [k stringByRemovingPercentEncoding] ?: k;
+                        v = [v stringByRemovingPercentEncoding] ?: v;
+                        if (gBuySpoof16 && ([k isEqualToString:@"buyTokens"] || [k isEqualToString:@"buySignatureTypes"] ||
+                            [k isEqualToString:@"publicInputComponents"])) continue; // drop iOS-27 keys only when spoofing
+                        NSString *t = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                        if (t.length && ([t characterAtIndex:0] == '{' || [t characterAtIndex:0] == '(')) continue; // skip structured
+                        if (k.length) { m[k] = v; overlaid++; }
+                    }
+                }
+                NSString *ptok = nil;
+                @synchronized (@"ARAuthWait") { ptok = gAuthToken; }
+                BOOL injected = NO;
+                if (afds.length) {
+                    m[@"hasConfirmedPaymentSheet"] = @"true";
+                    m[@"hasBeenAuthedForBuy"] = @"true";
+                    m[@"ageCheck"] = @"true";
+                    m[@"afds"] = afds;
+                    if (ptok.length) m[@"passwordToken"] = ptok;
+                    injected = YES;
+                }
+                NSData *nb = [NSPropertyListSerialization dataWithPropertyList:m
+                                 format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+                if (nb) {
+                    newBody = nb;
+                    if (gBuySpoof16) { @try {
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
+                            @"AppStore/3.0 iOS/16.7.16 model/iPhone10,5 hwp/t8015 build/20H392 (6; dt:161) AMS/1", @"User-Agent");
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
+                            @"143450-7,29", @"X-Apple-Store-Front");
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
+                            @"iPhone10,5 iPhone9,2", @"X-Apple-TA-Device");
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
+                            @"FB", @"X-Apple-TID-Action");
+                    } @catch (__unused NSException *e) {} }
+                    ar_log(@"BUYINJECT spoof16=%d: %@ (len %lu->%lu)", gBuySpoof16 ? 1 : 0,
+                           injected ? [NSString stringWithFormat:@"afds(%lu)+pwtok(%lu)+%d buyParams", (unsigned long)afds.length, (unsigned long)ptok.length, overlaid] : @"no afds yet",
+                           (unsigned long)[d length], (unsigned long)nb.length);
+                }
+            } else if (d) {
+                NSString *s = nil;
+                @try { id o = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL];
+                       if (o) s = [o description]; } @catch (__unused NSException *e) {}
+                if (!s) { @try { s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]; } @catch (__unused NSException *e) {} }
+                if (s.length > 1800) s = [s substringToIndex:1800];
+                ar_log(@"BUYBODY url=%@ len=%lu body=%@ (afds=%@)", u, (unsigned long)[d length],
+                       s ?: @"<binary>", afds.length ? @"ready" : @"<none>");
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    if (orig_setHTTPBody) ((void (*)(id, SEL, id))orig_setHTTPBody)(self, _cmd, newBody);
+}
+
+static void ARInstallBuyBodyObserve(void) {
+    static BOOL bodyDone = NO, fdsDone = NO;
+    if (!bodyDone) {
+        Class c = NSClassFromString(@"NSMutableURLRequest");
+        if (c) {
+            ARReplaceInstanceMethod(c, NSSelectorFromString(@"setHTTPBody:"),
+                                    (IMP)hooked_setHTTPBody, (IMP *)&orig_setHTTPBody);
+            bodyDone = YES;
+            ar_log(@"BUYBODY observer installed");
+        }
+    }
+    if (!fdsDone) {
+        Class f = NSClassFromString(@"AMSGenerateFDSTask");
+        if (f) {
+            ARReplaceInstanceMethod(f, NSSelectorFromString(@"runTask"),
+                                    (IMP)hooked_fdsRunTask, (IMP *)&orig_fdsRunTask);
+            fdsDone = YES;
+            ar_log(@"AFDS runTask hook installed");
+        }
+    }
 }
 
 static BOOL gBuyHooked = NO;
@@ -2091,7 +2999,7 @@ static void ARInstallBuyObserver(void) {
 // until it succeeds. Registered only when at least one fix is enabled.
 static void ARImageLoadCb(const struct mach_header *mh, intptr_t slide) {
     (void)mh; (void)slide;
-    if (ARPaymentFixLegacy() && !gPaymentSheetHooked) ARInstallPaymentSheetFix();
+    if (ARPaymentFixEnabled() && !gPaymentSheetHooked) ARInstallPaymentSheetFix();
     if (ARMescalRelay()      && !gMescalHooked)       ARInstallMescalRelay();
     if (ARMescalRelay()      && !orig_amsAnisetteHeaders) ARInstallAMSAnisette();
     if (ARLogBuyProduct() && ARIsStoreClient() && !gBuyHooked) ARInstallBuyObserver();
@@ -2349,7 +3257,7 @@ static void ARInstallHooks(void) {
 
     // App Store authorization-sheet (Angel) fix, opt-in. Install now if the class
     // is already present, and watch image loads for appstored's lazy load of it.
-    if (ARPaymentFixLegacy()) ARInstallPaymentSheetFix();
+    if (ARPaymentFixEnabled()) ARInstallPaymentSheetFix();
 
     // Mescal (FairPlay SAP) relay for the App Store "Get"/buyProduct path.
     if (ARMescalRelay()) ARInstallMescalRelay();
@@ -2359,9 +3267,19 @@ static void ARInstallHooks(void) {
     // buyProduct response observer (store clients only) — read the server verdict.
     if (ARLogBuyProduct() && ARIsStoreClient()) ARInstallBuyObserver();
 
+    // B/M3: one-shot dump of the native authenticate chain's API (store client or
+    // the App Store UI app, where AKAppleIDAuthenticationController lives).
+    if (ARLogBuyProduct() && (ARIsStoreClient() || ARIsAppStoreUI())) { ARDumpAuthClasses(); ARInstallAuthObserve(); }
+    if (ARLogBuyProduct() && ARIsStoreClient()) ARInstallBuyBodyObserve();
+
+    // App Store UI app: poll for and present the authorization password sheet that
+    // appstored relays but cannot show itself. Self-gates on process + pref; the
+    // timer retries presentation until the app has a key window / top VC.
+    if (ARAuthDialogRelay() && ARIsAppStoreUI()) ARInstallAuthDialogPresenter();
+
     // Watch image loads once if any AMS feature is enabled but not yet installed
     // (AMSPaymentSheetTask / AMSMescalFairPlay / AMSURLSession load lazily).
-    if ((ARPaymentFixLegacy() && !gPaymentSheetHooked) ||
+    if ((ARPaymentFixEnabled() && !gPaymentSheetHooked) ||
         (ARMescalRelay()      && !gMescalHooked) ||
         (ARMescalRelay()      && !orig_amsAnisetteHeaders) ||
         (ARLogBuyProduct() && ARIsStoreClient() && !gBuyHooked)) {
