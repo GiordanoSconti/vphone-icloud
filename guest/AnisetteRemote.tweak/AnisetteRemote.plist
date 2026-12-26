@@ -9,9 +9,18 @@
 			<string>akd</string>
 			<string>accountsd</string>
 			<string>Preferences</string>
+			<string>amsaccountsd</string>
+			<string>itunescloudd</string>
 			<string>appstored</string>
 			<string>itunesstored</string>
 			<string>storekitd</string>
+			<string>AppStore</string>
+			<string>promotedcontentd</string>
+			<string>servicesintelligenced</string>
+			<string>amsengagementd</string>
+			<string>fairplaydeviceidentityd</string>
+			<string>fairplayd</string>
+			<string>fairplayd.H2</string>
 		</array>
 		<key>Frameworks</key>
 		<array>

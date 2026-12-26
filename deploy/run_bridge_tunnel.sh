@@ -47,6 +47,17 @@ sleep 0.2
   -R 6974:127.0.0.1:6974 \
   -R 6975:127.0.0.1:6975 \
   -p "$SSH_PORT" "root@${GUEST_IP}"
+# push bridge (6978) in its OWN best-effort connection: ExitOnForwardFailure=no
+# so a stale 6978 listener (e.g. a leftover manual push tunnel) never brings
+# down the core tunnel above.
+pkill -f "ssh.*-R 6978:127.0.0.1:6978.*${GUEST_IP}" 2>/dev/null || true
+sleep 0.5
+"${SSH[@]}" \
+  -o ExitOnForwardFailure=no \
+  -o ServerAliveInterval=15 \
+  -f -N \
+  -R 6978:127.0.0.1:6978 \
+  -p "$SSH_PORT" "root@${GUEST_IP}" 2>/dev/null || echo "[tunnel] 6978 (push) busy — skipped (non-fatal)"
 
 # 3) Point the tweak at the tunnel endpoints. The tweak reads CONFIG_PATH
 #    (/Library/Preferences/...) first, then the Caches fallback — but akd and
@@ -58,13 +69,18 @@ MODE="${ATTEST_MODE:-legacy}"
 SHEET="${SHEET_FIX:-off}"
 MESCAL="${MESCAL:-off}"
 AUTHDLG="${AUTHDLG:-$MESCAL}"
-"${SSH[@]}" -p "$SSH_PORT" "root@${GUEST_IP}" 'bash -s' "$MODE" "$SHEET" "$MESCAL" "$AUTHDLG" <<'REMOTE'
+IDSPOOF="${IDSPOOF:-on}"
+"${SSH[@]}" -p "$SSH_PORT" "root@${GUEST_IP}" 'bash -s' "$MODE" "$SHEET" "$MESCAL" "$AUTHDLG" "$IDSPOOF" <<'REMOTE'
 set -e
 MODE="${1:-legacy}"
 SHEET="${2:-off}"
 MESCAL="${3:-off}"
 AUTHDLG="${4:-off}"
+IDSPOOF="${5:-on}"
 MREL="<false/>"; [ "$MESCAL" = on ] && MREL="<true/>"
+# Identity spoof (serial/guid -> phone). Default on; off makes the purchase
+# identity consistent with the VM account for diagnosing the buyProduct gate.
+ISPF="<true/>"; [ "$IDSPOOF" = off ] && ISPF="<false/>"
 # Turn on the buyProduct observer whenever the Mescal relay is on (store verdict).
 LBUY="<false/>"; [ "$MESCAL" = on ] && LBUY="<true/>"
 # Present the authorization password sheet in the App Store UI app.
@@ -91,6 +107,10 @@ PLIST_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 	${LBUY}
 	<key>authDialog</key>
 	${ADLG}
+	<key>pushRelay</key>
+	<true/>
+	<key>idSpoofMG</key>
+	${ISPF}
 </dict>
 </plist>"
 # Targets akd / Preferences actually read (real view via /rootfs), plus the
@@ -99,7 +119,7 @@ for d in /rootfs/Library/Preferences /rootfs/var/mobile/Library/Caches /Library/
   mkdir -p "$d" 2>/dev/null || true
   printf '%s\n' "$PLIST_CONTENT" > "$d/com.vphone.anisette-remote.plist" 2>/dev/null || true
 done
-echo "[tunnel] plist written (real view + bootstrap; mescalRelay=$MESCAL)"
+echo "[tunnel] plist written (real view + bootstrap; mescalRelay=$MESCAL idSpoofMG=$IDSPOOF)"
 # Bounce the daemons so they re-read the config and re-inject (akd early-boot
 # with a passcode needs this after unlock anyway). Settings/Preferences reloads
 # when the user reopens it, so it is not force-killed here.

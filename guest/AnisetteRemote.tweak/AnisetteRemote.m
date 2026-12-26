@@ -9,16 +9,26 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <setjmp.h>
+#include <signal.h>
+extern kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include "fishhook.h"
 #if __has_include(<ptrauth.h>)
 #include <ptrauth.h>
+#include <errno.h>
+#include <sys/mman.h>
+#include <libkern/OSCacheControl.h>
 #endif
 
 // Block invoke pointers are signed on arm64e. The reply blocks of akd's
@@ -147,6 +157,9 @@ static NSString *ARNacBaseURL(void) {
 }
 
 static NSString *ARDescribeObj(id obj);   // defined below; used by ARInjectPhoneBAA
+static NSString *ARPhoneSerial(void);
+static NSString *ARPhoneGuid(void);
+static BOOL ARIdSpoofMG(void);
 
 // attestationMode: "legacy" (default) = classic anisette/Absinthe, force
 // isStrongDeviceIdentitySupported -> NO, no BAA. "strong" = present a genuine
@@ -455,6 +468,16 @@ static BOOL ARIsStoreClient(void) {
 static BOOL ARIsAppStoreUI(void) {
     const char *n = getprogname() ?: "";
     return strstr(n, "AppStore") != NULL;
+}
+
+// The AMS accounts daemon builds the store auth body (auth/v1/native) and reads
+// device identity (serial/guid) via MobileGestalt from its OWN binary stub, so
+// the MG fishhook + AMSDevice swizzle DO take effect here (unlike shared-cache
+// internal calls). Identity hooks only; NOT the buyProduct completion observer
+// (unsafe in this fragile daemon, per the note above).
+static BOOL ARIsAccountDaemon(void) {
+    const char *n = getprogname() ?: "";
+    return strstr(n, "amsaccountsd") != NULL || strstr(n, "itunescloudd") != NULL;
 }
 
 // authDialog: present the kind=authorization password sheet by relaying it from
@@ -856,6 +879,106 @@ static NSDictionary *ARHeaderDictionary(ARSnapshot *s) {
 }
 
 #pragma mark - IMP swizzle
+
+#pragma mark - Push token relay (GrandSlam ptkn)
+
+// GrandSlam GsService2/postdata rejects the VM with "Push token is invalid": the VM's apsd
+// has no APNs token, so akd sets `noptkn` and -[APSConnection publicToken] returns nil.
+// We relay the real phone's base APNs push token (read live from its apsd keychain by
+// deploy/push_token_bridge.py) and return it from publicToken, so akd builds the cpd with
+// ptkn=<phone> and GrandSlam authenticates (verified: 401 -> 200, no challenge-push).
+// Gated by the `pushRelay` config flag.
+static NSString *gPushBaseURL = nil;
+static NSString *ARPushBaseURL(void) {
+    if (gPushBaseURL) return gPushBaseURL;
+    NSString *url = ARConfigDict()[@"pushBridgeURL"];
+    if (url.length == 0) {
+        NSURL *b = [NSURL URLWithString:ARBridgeBaseURL()];
+        url = [NSString stringWithFormat:@"%@://%@:6978", b.scheme ?: @"http", b.host ?: @"127.0.0.1"];
+    }
+    gPushBaseURL = [url copy];
+    return gPushBaseURL;
+}
+
+static BOOL ARPushRelay(void) {
+    static BOOL on = NO, loaded = NO;
+    if (!loaded) { on = [ARConfigDict()[@"pushRelay"] boolValue]; loaded = YES; }
+    return on;
+}
+
+static NSData *gPushToken = nil;
+static NSTimeInterval gPushTokenAt = 0;
+static NSData *ARFetchPushToken(void) {
+    @synchronized (@"ARPushTok") {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (gPushToken.length && (now - gPushTokenAt) < 300) return gPushToken;     // 5-min cache
+        if (gPushTokenAt > 0 && (now - gPushTokenAt) < 2) return gPushToken;         // rate-limit misses
+        gPushTokenAt = now;
+        NSInteger status = 0;
+        NSData *resp = ARHTTPGet([ARPushBaseURL() stringByAppendingString:@"/v1/push/token"], &status);
+        if (status == 200 && resp.length) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+            NSString *hex = [j isKindOfClass:[NSDictionary class]] ? j[@"token"] : nil;
+            if (hex.length >= 2) {
+                NSMutableData *d = [NSMutableData dataWithCapacity:hex.length / 2];
+                for (NSUInteger i = 0; i + 1 < hex.length; i += 2) {
+                    unsigned v = 0; sscanf([[hex substringWithRange:NSMakeRange(i, 2)] UTF8String], "%x", &v);
+                    UInt8 b = (UInt8)v; [d appendBytes:&b length:1];
+                }
+                if (d.length) { gPushToken = [d copy]; ar_log(@"PUSHTOKEN fetched %lu bytes", (unsigned long)d.length); }
+            }
+        } else {
+            ar_log(@"PUSHTOKEN fetch failed status=%ld len=%lu", (long)status, (unsigned long)resp.length);
+        }
+        return gPushToken;
+    }
+}
+
+static NSData *(*orig_publicToken)(id, SEL) = NULL;
+static NSData *hooked_publicToken(id self, SEL _cmd) {
+    NSData *orig = orig_publicToken ? orig_publicToken(self, _cmd) : nil;
+    if ([orig isKindOfClass:[NSData class]] && [orig length]) return orig;  // device already has one
+    if (!ARPushRelay()) return orig;
+    NSData *tok = ARFetchPushToken();
+    if (tok.length) return tok;
+    return orig;
+}
+
+#pragma mark - MacAppStore dt:1 store pivot
+
+// Present the store flow as the Mac App Store (dt:1) rather than an iPhone: MacAppStore UA,
+// fairPlayDeviceType "dt:1", 12-hex store GUID. Apple then returns buyProduct HTTP 200 with a
+// PLAINTEXT universal .ipa (dp=0, no FairPlay transport). See tiann/iauth. Gated by `dt1Store`,
+// mutually exclusive with buySpoof16.
+static BOOL ARDt1Store(void) {
+    static BOOL on = NO, loaded = NO;
+    if (!loaded) { on = [ARConfigDict()[@"dt1Store"] boolValue]; loaded = YES; }
+    return on;
+}
+static NSString *gStoreGuid12 = nil;
+static NSString *ARStoreGuid12(NSString *seedDeviceId) {
+    if (gStoreGuid12.length) return gStoreGuid12;
+    NSString *cfg = ARConfigDict()[@"storeGuid12"];
+    if (cfg.length >= 12) { gStoreGuid12 = [[cfg substringToIndex:12] uppercaseString]; return gStoreGuid12; }
+    NSMutableString *hex = [NSMutableString string];
+    for (NSUInteger i = 0; i < seedDeviceId.length && hex.length < 12; i++) {
+        unichar c = [seedDeviceId characterAtIndex:i];
+        if ((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')) [hex appendFormat:@"%C", c];
+    }
+    while (hex.length < 12) [hex appendString:@"0"];
+    gStoreGuid12 = [[hex substringToIndex:12] uppercaseString];
+    return gStoreGuid12;
+}
+static NSString *(*orig_fp_devtype)(id, SEL) = NULL;
+static NSString *hooked_fp_devtype(id self, SEL _cmd) {
+    if (ARDt1Store()) return @"dt:1";
+    return orig_fp_devtype ? orig_fp_devtype(self, _cmd) : nil;
+}
+static NSString *(*orig_ss_fp_devtype)(id, SEL) = NULL;
+static NSString *hooked_ss_fp_devtype(id self, SEL _cmd) {
+    if (ARDt1Store()) return @"dt:1";
+    return orig_ss_fp_devtype ? orig_ss_fp_devtype(self, _cmd) : nil;
+}
 
 static NSMutableSet<NSString *> *ARSwizzledKeys(void) {
     static NSMutableSet *set;
@@ -1640,6 +1763,20 @@ static void ARStampGSARequest(id request) {
     } @catch (__unused NSException *e) {}
 }
 
+static NSData *ARRewriteIdentityData(NSData *d) {
+    @try {
+        if (![d isKindOfClass:[NSData class]]) return nil;
+        id dd = [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListMutableContainers format:NULL error:NULL];
+        if (![dd isKindOfClass:[NSDictionary class]] || ![dd respondsToSelector:@selector(setObject:forKey:)]) return nil;
+        NSMutableDictionary *am = dd; BOOL ch=NO;
+        if ([am[@"serialNumber"] isKindOfClass:[NSString class]] && ![am[@"serialNumber"] isEqualToString:ARPhoneSerial()]) { am[@"serialNumber"]=ARPhoneSerial(); ch=YES; }
+        if ([am[@"guid"] isKindOfClass:[NSString class]] && ![am[@"guid"] isEqualToString:ARPhoneGuid()]) { am[@"guid"]=ARPhoneGuid(); ch=YES; }
+        if (!ch) return nil;
+        NSData *nb=[NSPropertyListSerialization dataWithPropertyList:am format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+        if (nb) ar_log(@"IDFIX task body serial+guid -> phone");
+        return nb;
+    } @catch (__unused NSException *e) { return nil; }
+}
 static id hooked_dataTaskWithRequestCompletion(id self, SEL _cmd, id request, id completion) {
     ARStampGSARequest(request);
     return orig_dataTaskWithRequestCompletion
@@ -2055,9 +2192,23 @@ static NSString *gAuthToken = nil;   // PET or passwordToken -> X-Token
 static NSString *gAuthDsid  = nil;   // dsPersonId / adsid    -> X-Dsid / iCloud-DSID
 static long gAuthWaitingId  = -1;    // dialog id a waiter is already polling for
 static NSString *gAfds = nil;          // SEP-attested afds (hex) minted on the phone
-static NSString *gDlgBuyParams = nil;  // okButtonAction.buyParams from the auth dialog
+static NSString *gKbsync = nil;        // SEP-backed keybag-sync blob (base64) from the phone
+static BOOL gKbsyncFetching = NO;
+static NSString *gXToken = nil;        // phone media token (X-Token header)
+static BOOL gXTokenFetching = NO;
+static NSString *gCookies = nil;       // phone store-session cookies (Cookie header)
+static BOOL gCookiesFetching = NO;
+static NSString *gDlgBuyParams = nil;
+#define DLGBP_PATH  @"/var/mobile/Library/Caches/com.vphone.dlgbuyparams.txt"  // DIAG: server-demanded buyParams
+#define BUYBODY_PATH @"/var/mobile/Library/Caches/com.vphone.buybody.txt"      // DIAG: our outgoing resubmit body
+#define BUYRESP_PATH @"/var/mobile/Library/Caches/com.vphone.buyresp.txt"      // DIAG: server response (last buyProduct)  // okButtonAction.buyParams from the auth dialog
+#define BUYHDR_PATH  @"/var/mobile/Library/Caches/com.vphone.buyhdr.txt"       // DIAG: buyProduct request headers
+#define AUTHREQ_PATH @"/var/mobile/Library/Caches/com.vphone.authreq.txt"      // DIAG: authenticate/sign-in request body+headers
+#define AUTHRES_PATH @"/var/mobile/Library/Caches/com.vphone.authres.txt"      // DIAG: full AMSAuthenticateResult fields
 static BOOL gBuySpoof16 = NO;        // iOS-16 store-flow spoof on buyProduct (OFF = native iOS-27 flow)
 static BOOL gAfdsMinting = NO;
+static BOOL gAfdsSynthetic = NO;   // opt-in: try synthetic afds (fdsTryGenerate, no-crash)
+static double gFdsWinUntil = 0.0;   // FDS-SEP trace window (CFAbsoluteTime); set in runTask
 
 // B/M3 phase-2b: drive the native AMSAuthenticateTask ourselves with the captured
 // raw password. The native chain never self-starts on the guest (appstored can't
@@ -2247,7 +2398,6 @@ static void ARWaitAuthorize(long dialogId) {
 
 static void ARRelayAuthDialog(id dialogObj) {
     @try {
-        if (!ARAuthDialogRelay()) return;
         if (![dialogObj isKindOfClass:[NSDictionary class]]) return;
         NSDictionary *dlg = dialogObj;
         NSString *kind = dlg[@"kind"];
@@ -2259,8 +2409,17 @@ static void ARRelayAuthDialog(id dialogObj) {
         NSString *buyParams = [ok[@"buyParams"] isKindOfClass:[NSString class]] ? ok[@"buyParams"] : @"";
         NSString *buyURL    = [ok[@"url"] isKindOfClass:[NSString class]] ? ok[@"url"] : @"";
 
+        // Always capture the server-confirmed buyParams for the native iOS-27 resubmit,
+        // regardless of the authDialog bridge relay (the resubmit needs confirmedPaymentUUID
+        // etc.). Only the dialog-UI relay to the App Store app below is opt-in.
+        if (buyParams.length) {
+            @synchronized (@"ARAuthRelay") { gDlgBuyParams = [buyParams copy]; }
+            ar_log(@"AUTHDLG captured buyParams for native resubmit (%luB)", (unsigned long)buyParams.length);
+            [buyParams writeToFile:DLGBP_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL];  // DIAG
+        }
+
+        if (!ARAuthDialogRelay()) return;
         @synchronized (@"ARAuthRelay") {
-            gDlgBuyParams = [buyParams copy];   // confirmed buyParams for the afds resubmit
             if (buyParams.length && [buyParams isEqualToString:gLastRelayedAuthParams]) return;
             gLastRelayedAuthParams = [buyParams copy];
         }
@@ -2314,6 +2473,7 @@ static id hooked_plistWithData(Class self, SEL _cmd, id data, NSUInteger opts, v
             if (d[@"failureType"] || d[@"songList"] || d[@"dialog"] || d[@"customerMessage"] ||
                 d[@"download-queue-item-count"] || d[@"jingleDocType"] || d[@"cancel-purchase-batch"]) {
                 NSString *s = [d description];
+                [s writeToFile:BUYRESP_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL];  // DIAG full response
                 if (s.length > 2200) s = [s substringToIndex:2200];
                 ar_log(@"BUY [plist] %@", s);
             }
@@ -2683,6 +2843,30 @@ static id hooked_authResultInit(id self, SEL _cmd, id account) {
     return r;
 }
 
+// Cross-process relay of the 32-char passwordToken: the authenticate (and the
+// serverResponse getter) runs in the App Store app, but buyProduct runs in appstored
+// (a different process -> gAuthToken does not cross). Stash the token in a shared file
+// under the Caches dir (same dir as the tweak log, visible to every process) so
+// appstored's buyProduct injection can pick it up.
+#define PWTOK_PATH @"/var/mobile/Library/Caches/com.vphone.pwtok"
+static void ARWritePwTok(NSString *tok, NSString *dsid) {
+    @try {
+        if (!tok.length) return;
+        NSString *blob = [NSString stringWithFormat:@"%@\n%@", tok, dsid ?: @""];
+        [blob writeToFile:PWTOK_PATH atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (__unused NSException *e) {}
+}
+static NSString *ARReadPwTok(NSString **outDsid) {
+    @try {
+        NSString *blob = [NSString stringWithContentsOfFile:PWTOK_PATH encoding:NSUTF8StringEncoding error:nil];
+        if (!blob.length) return nil;
+        NSArray *lines = [blob componentsSeparatedByString:@"\n"];
+        NSString *tok = lines.count > 0 ? lines[0] : nil;
+        if (outDsid && lines.count > 1) *outDsid = lines[1];
+        return tok.length ? tok : nil;
+    } @catch (__unused NSException *e) { return nil; }
+}
+
 // Capture the 32-char serverResponse.passwordToken at the moment the getter returns it
 // (the dict is populated here, not yet at _finishWithVerifiedAccount). Cache it into
 // gAuthToken so the next buyProduct injection attaches it (body passwordToken +
@@ -2698,12 +2882,58 @@ static id hooked_authResultServerResponse(id self, SEL _cmd) {
                            : ([sr[@"altDsid"] isKindOfClass:[NSString class]] ? sr[@"altDsid"] : nil);
             if (pt.length) {
                 @synchronized (@"ARAuthWait") { gAuthToken = [pt copy]; if (ds.length) gAuthDsid = [ds copy]; }
-                ar_log(@"AUTHZ passwordToken cached from serverResponse getter (len=%lu) — buyProduct will carry it",
+                ARWritePwTok(pt, ds);
+                ar_log(@"AUTHZ passwordToken cached from serverResponse getter (len=%lu) — relayed to appstored via file",
                        (unsigned long)pt.length);
+            }
+            // DIAG: dump EVERY field the authenticate produced, ONCE, to find any authorization
+            // signature / PET / token beyond passwordToken. GUARDED against re-entrancy: reading
+            // editToken/authenticationResults re-enters serverResponse (they are derived from it),
+            // which without the guard recurses until the stack overflows (it crashed the App Store).
+            {
+                static __thread int inAuthDump = 0;
+                static BOOL authDumped = NO;
+                if (!inAuthDump && !authDumped) {
+                    inAuthDump = 1;
+                    @try {
+                        NSMutableString *dump = [NSMutableString string];
+                        [dump appendFormat:@"serverResponse keys: %@\n", [[sr allKeys] componentsJoinedByString:@", "]];
+                        [dump appendFormat:@"serverResponse: %@\n\n", [sr description]];
+                        for (NSString *k in @[@"authenticationResults", @"editToken", @"authKitUpdateResult", @"account"]) {
+                            @try { id v = [self valueForKey:k];
+                                   [dump appendFormat:@"%@: %@\n\n", k, v ? [v description] : @"<nil>"]; }
+                            @catch (__unused NSException *e) { [dump appendFormat:@"%@: <err>\n\n", k]; }
+                        }
+                        [dump writeToFile:AUTHRES_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+                        authDumped = YES;
+                        ar_log(@"AUTHZ full AMSAuthenticateResult dumped to authres.txt (sr keys=%lu)", (unsigned long)[[sr allKeys] count]);
+                    } @catch (__unused NSException *e) {}
+                    inAuthDump = 0;
+                }
             }
         }
     } @catch (__unused NSException *e) {}
     return sr;
+}
+
+// DIAG: trace every X-Apple-*/X-Token header set on a buyProduct request, to see whether
+// StoreKit ever attaches a transaction-authorization signature and where X-Token comes from.
+static IMP orig_setValueForHeader = NULL;
+static void hooked_setValueForHeader(id self, SEL _cmd, id value, id field) {
+    @try {
+        NSString *f = [field isKindOfClass:[NSString class]] ? field : nil;
+        if (f && ([f hasPrefix:@"X-Apple-"] || [f caseInsensitiveCompare:@"X-Token"] == NSOrderedSame)) {
+            NSString *u = nil;
+            @try { id url = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"URL"));
+                   if ([url respondsToSelector:@selector(absoluteString)]) u = [url absoluteString]; } @catch (__unused NSException *e) {}
+            if (u && ([u rangeOfString:@"buyProduct"].location != NSNotFound || [u rangeOfString:@"MZBuy"].location != NSNotFound)) {
+                NSString *v = [value isKindOfClass:[NSString class]] ? value : [value description];
+                if (v.length > 90) v = [v substringToIndex:90];
+                ar_log(@"HDRSET %@ = %@", f, v ?: @"<nil>");
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    if (orig_setValueForHeader) ((void (*)(id, SEL, id, id))orig_setValueForHeader)(self, _cmd, value, field);
 }
 
 static void ARInstallAuthObserve(void) {
@@ -2721,6 +2951,9 @@ static void ARInstallAuthObserve(void) {
                                     (IMP)hooked_authResultInit, (IMP *)&orig_authResultInit);
     if (rc) ARReplaceInstanceMethod(rc, NSSelectorFromString(@"serverResponse"),
                                     (IMP)hooked_authResultServerResponse, (IMP *)&orig_authResultServerResponse);
+    Class mr = NSClassFromString(@"NSMutableURLRequest");
+    if (mr) ARReplaceInstanceMethod(mr, @selector(setValue:forHTTPHeaderField:),
+                                    (IMP)hooked_setValueForHeader, (IMP *)&orig_setValueForHeader);
     Class fr = NSClassFromString(@"AMSFinanceAuthenticateResponse");
     if (fr) ARReplaceInstanceMethod(fr, NSSelectorFromString(@"performWithTaskInfo:completionHandler:"),
                                     (IMP)hooked_amsFinancePerform, (IMP *)&orig_amsFinancePerform);
@@ -2745,9 +2978,16 @@ static void ARMintAfds(NSString *bagJSON, NSString *logKey, NSString *adamId) {
             if (adamId.length)  p[@"adamId"]  = adamId;
             if (logKey.length)  p[@"logKey"]  = logKey;
             if (bagJSON.length) p[@"bag"]     = bagJSON;   // already-JSON string
+            // Mint the afds for THIS guest purchase context. altDSID lets the phone
+            // sign for the same Apple ID. NOTE: natural mode (fdsMintNatural) hangs/
+            // crashes the phone appstored (rpc never returns) -> disabled. synthetic is
+            // opt-in below.
+            NSString *alt = nil; @synchronized (@"ARAuthWait") { alt = gAuthDsid; }
+            if (alt.length) p[@"altDSID"] = alt;
+            if (gAfdsSynthetic) p[@"synthetic"] = @YES;
             NSData *body = [NSJSONSerialization dataWithJSONObject:p options:0 error:NULL];
             NSInteger status = -1;
-            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/afds/mint"],
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/afds/auto"],
                                       @{@"Content-Type": @"application/json"}, body, &status);
             NSString *afds = nil;
             if (status == 200 && resp) {
@@ -2755,7 +2995,7 @@ static void ARMintAfds(NSString *bagJSON, NSString *logKey, NSString *adamId) {
                 if ([j isKindOfClass:[NSDictionary class]]) {
                     if ([j[@"ok"] boolValue] && [j[@"afds"] isKindOfClass:[NSString class]])
                         afds = j[@"afds"];
-                    ar_log(@"AFDS mint -> ok=%@ bytes=%@ err=%@", j[@"ok"], j[@"bytes"], j[@"error"] ?: @"");
+                    ar_log(@"AFDS mint -> ok=%@ bytes=%@ via=%@ err=%@ detail=%@", j[@"ok"], j[@"bytes"], j[@"via"] ?: @"?", j[@"error"] ?: @"", j[@"detail"] ?: @"");
                 }
             } else {
                 ar_log(@"AFDS mint HTTP status=%ld", (long)status);
@@ -2767,21 +3007,205 @@ static void ARMintAfds(NSString *bagJSON, NSString *logKey, NSString *adamId) {
     });
 }
 
+// Fetch the SEP-backed keybag-sync (kbsync) blob from the phone via the bridge
+// (/v1/keybag/sync -> AMSKeybag keybagSyncDataWithAccountID:transactionType:1). The
+// guest has no FairPlay context so it cannot produce kbsync; the phone can. Cached
+// as base64 for injection into the buyProduct body. Async; retap Get once ready.
+static void ARFetchKbsync(void) {
+    @synchronized (@"ARKbsync") { if (gKbsync || gKbsyncFetching) return; gKbsyncFetching = YES; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"transactionType": @1} options:0 error:NULL];
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/keybag/sync"],
+                                      @{@"Content-Type": @"application/json"}, body, &status);
+            NSString *kb = nil;
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    if ([j[@"ok"] boolValue] && [j[@"kbsync"] isKindOfClass:[NSString class]]) kb = j[@"kbsync"];
+                    ar_log(@"KBSYNC fetch -> ok=%@ via=%@ len=%lu err=%@", j[@"ok"], j[@"via"] ?: @"?",
+                           (unsigned long)[kb length], j[@"error"] ?: @"");
+                }
+            } else { ar_log(@"KBSYNC fetch HTTP status=%ld", (long)status); }
+            @synchronized (@"ARKbsync") { if (kb.length) gKbsync = [kb copy]; gKbsyncFetching = NO; }
+            if (kb.length) ar_log(@"KBSYNC cached (%lu b64) — retap Get to inject into buyProduct body", (unsigned long)kb.length);
+        } @catch (__unused NSException *e) { @synchronized (@"ARKbsync") { gKbsyncFetching = NO; } }
+    });
+}
+
+// Fetch the phone's media token (X-Token header value) from the bridge (/v1/xtoken).
+// The guest's own X-Token is a different per-device token; the store authorizes the
+// phone's. Cached for injection as the X-Token header on the buyProduct. Async.
+static void ARFetchXToken(void) {
+    @synchronized (@"ARXToken") { if (gXToken || gXTokenFetching) return; gXTokenFetching = YES; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/xtoken"],
+                                      @{@"Content-Type": @"application/json"}, [NSData data], &status);
+            NSString *xt = nil;
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    if ([j[@"ok"] boolValue] && [j[@"xtoken"] isKindOfClass:[NSString class]]) xt = j[@"xtoken"];
+                    ar_log(@"XTOKEN fetch -> ok=%@ len=%lu err=%@", j[@"ok"], (unsigned long)[xt length], j[@"error"] ?: @"");
+                }
+            } else { ar_log(@"XTOKEN fetch HTTP status=%ld", (long)status); }
+            @synchronized (@"ARXToken") { if (xt.length) gXToken = [xt copy]; gXTokenFetching = NO; }
+            if (xt.length) ar_log(@"XTOKEN cached (%lu) — retap Get to inject as X-Token header", (unsigned long)xt.length);
+        } @catch (__unused NSException *e) { @synchronized (@"ARXToken") { gXTokenFetching = NO; } }
+    });
+}
+
+// Fetch the phone's store-session cookies (mz_at*, X-Dsid, …) from the bridge
+// (/v1/cookies). Full session transplant into the guest's buyProduct Cookie header.
+static void ARFetchCookies(void) {
+    @synchronized (@"ARCookies") { if (gCookies || gCookiesFetching) return; gCookiesFetching = YES; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            NSInteger status = -1;
+            NSData *resp = ARHTTPPost([ARMescalBaseURL() stringByAppendingString:@"/v1/cookies"],
+                                      @{@"Content-Type": @"application/json"}, [NSData data], &status);
+            NSString *ck = nil;
+            if (status == 200 && resp) {
+                id j = [NSJSONSerialization JSONObjectWithData:resp options:0 error:NULL];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    if ([j[@"ok"] boolValue] && [j[@"cookie"] isKindOfClass:[NSString class]]) ck = j[@"cookie"];
+                    ar_log(@"COOKIES fetch -> ok=%@ len=%lu count=%@", j[@"ok"], (unsigned long)[ck length], j[@"count"]);
+                }
+            } else { ar_log(@"COOKIES fetch HTTP status=%ld", (long)status); }
+            @synchronized (@"ARCookies") { if (ck.length) gCookies = [ck copy]; gCookiesFetching = NO; }
+            if (ck.length) ar_log(@"COOKIES cached (%lu) — retap Get to inject Cookie header", (unsigned long)ck.length);
+        } @catch (__unused NSException *e) { @synchronized (@"ARCookies") { gCookiesFetching = NO; } }
+    });
+}
+
 // -[AMSGenerateFDSTask runTask]: capture the purchase bag/logKey/adamId the guest
 // uses, then mint the afds on the phone for that exact context (once).
+// DIAG: one-shot dump of the FDS bag's ObjC-visible methods + ivars, to find how to
+// read a Swift ASDAMSBag's contents (which keys enable AFDS-V2).
+// DIAG: swizzle ASDAMSBag's ObjC typed getters to reveal which bag keys the FDS/buy
+// flow actually reads (and their values), scoped to the FDS window. ASDAMSBag has no
+// enumeration, so this is how we learn the keys to rebuild a minimal bag.
+static IMP o_bagBool = NULL, o_bagStr = NULL, o_bagDict = NULL, o_bagArr = NULL, o_bagInt = NULL;
+static BOOL h_bagBool(id self, SEL _cmd, id key) {
+    BOOL r = o_bagBool ? ((BOOL (*)(id, SEL, id))o_bagBool)(self, _cmd, key) : NO;
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"BAGKEY bool %@ = %d", key, r);
+    return r;
+}
+static id h_bagStr(id self, SEL _cmd, id key) {
+    id r = o_bagStr ? ((id (*)(id, SEL, id))o_bagStr)(self, _cmd, key) : nil;
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"BAGKEY str %@ = %@", key, r);
+    return r;
+}
+static id h_bagDict(id self, SEL _cmd, id key) {
+    id r = o_bagDict ? ((id (*)(id, SEL, id))o_bagDict)(self, _cmd, key) : nil;
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"BAGKEY dict %@ = %@", key, r ? [r description] : @"nil");
+    return r;
+}
+static id h_bagArr(id self, SEL _cmd, id key) {
+    id r = o_bagArr ? ((id (*)(id, SEL, id))o_bagArr)(self, _cmd, key) : nil;
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"BAGKEY arr %@ = %@", key, r ? [r description] : @"nil");
+    return r;
+}
+static NSInteger h_bagInt(id self, SEL _cmd, id key) {
+    NSInteger r = o_bagInt ? ((NSInteger (*)(id, SEL, id))o_bagInt)(self, _cmd, key) : 0;
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"BAGKEY int %@ = %ld", key, (long)r);
+    return r;
+}
+static void ARSwizzleBagGetters(id bag) {
+    static BOOL done = NO;
+    if (done || !bag) return; done = YES;
+    @try {
+        Class bc = object_getClass(bag);
+        ARReplaceInstanceMethod(bc, @selector(boolForKey:),       (IMP)h_bagBool, (IMP *)&o_bagBool);
+        ARReplaceInstanceMethod(bc, @selector(stringForKey:),     (IMP)h_bagStr,  (IMP *)&o_bagStr);
+        ARReplaceInstanceMethod(bc, @selector(dictionaryForKey:), (IMP)h_bagDict, (IMP *)&o_bagDict);
+        ARReplaceInstanceMethod(bc, @selector(arrayForKey:),      (IMP)h_bagArr,  (IMP *)&o_bagArr);
+        ARReplaceInstanceMethod(bc, @selector(integerForKey:),    (IMP)h_bagInt,  (IMP *)&o_bagInt);
+        ar_log(@"BAGKEY swizzled ASDAMSBag getters on %@", NSStringFromClass(bc));
+    } @catch (__unused NSException *e) {}
+}
+
+static NSDictionary *ARBagToDict(id bag, int depth) {
+    if (!bag || depth > 3) return nil;
+    if ([bag isKindOfClass:[NSDictionary class]]) return bag;
+    if ([bag respondsToSelector:@selector(allKeys)] && [bag respondsToSelector:@selector(objectForKey:)]) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        @try {
+            NSArray *keys = ((id (*)(id, SEL))objc_msgSend)(bag, @selector(allKeys));
+            for (id k in keys) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                id v = ((id (*)(id, SEL, id))objc_msgSend)(bag, @selector(objectForKey:), k);
+                if ([v isKindOfClass:[NSString class]]) d[k] = v;
+                else if ([v isKindOfClass:[NSNumber class]]) d[k] = [v stringValue];
+                else if ([v isKindOfClass:[NSData class]]) d[k] = [v base64EncodedStringWithOptions:0];
+                else if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) d[k] = v;
+                else if (v) d[k] = [v description];
+            }
+        } @catch (__unused NSException *e) {}
+        if (d.count) return d;
+    }
+    for (NSString *acc in @[@"profile", @"processInfo"]) {
+        if ([bag respondsToSelector:NSSelectorFromString(acc)]) {
+            @try { id inner = ((id (*)(id, SEL))objc_msgSend)(bag, NSSelectorFromString(acc));
+                   if (inner && inner != bag) { NSDictionary *d = ARBagToDict(inner, depth + 1); if (d.count) return d; } }
+            @catch (__unused NSException *e) {}
+        }
+    }
+    @try { id iv = [bag valueForKey:@"bag"]; if (iv && iv != bag) { NSDictionary *d = ARBagToDict(iv, depth + 1); if (d.count) return d; } }
+    @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void ARDumpBagClass(id bag) {
+    static int dumps = 0;
+    if (!bag || dumps >= 3) return; dumps++;
+    @try {
+        Class c = [bag class];
+        ar_log(@"AFDS bag class=%@ super=%@", NSStringFromClass(c), NSStringFromClass([c superclass]));
+        unsigned int n = 0; Method *ms = class_copyMethodList(c, &n);
+        NSMutableArray *mn = [NSMutableArray array];
+        for (unsigned i = 0; i < n && i < 80; i++) [mn addObject:NSStringFromSelector(method_getName(ms[i]))];
+        if (ms) free(ms);
+        ar_log(@"AFDS bag methods: %@", [mn componentsJoinedByString:@","]);
+        unsigned int iv = 0; Ivar *ivs = class_copyIvarList(c, &iv);
+        NSMutableArray *ivn = [NSMutableArray array];
+        for (unsigned i = 0; i < iv && i < 60; i++) { const char *nm = ivar_getName(ivs[i]); if (nm) [ivn addObject:@(nm)]; }
+        if (ivs) free(ivs);
+        ar_log(@"AFDS bag ivars: %@", [ivn componentsJoinedByString:@","]);
+        for (NSString *sel in @[@"dictionaryRepresentation", @"dictionary", @"allKeys", @"bag", @"underlyingBag", @"storage"]) {
+            SEL se = NSSelectorFromString(sel);
+            if ([bag respondsToSelector:se]) {
+                @try { id v = ((id (*)(id, SEL))objc_msgSend)(bag, se);
+                       ar_log(@"AFDS bag.%@ -> %@ (%@)", sel, NSStringFromClass([v class]),
+                              [v respondsToSelector:@selector(count)] ? [NSString stringWithFormat:@"%lu", (unsigned long)((NSUInteger(*)(id,SEL))objc_msgSend)(v,@selector(count))] : @"?"); }
+                @catch (__unused NSException *e) {}
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void ARProbeFPDI(void);   // fwd decl (defined after the FPDI trace hooks)
 static IMP orig_fdsRunTask = NULL;
 static id hooked_fdsRunTask(id self, SEL _cmd) {
+    gFdsWinUntil = CFAbsoluteTimeGetCurrent() + 12.0;   // open FDS-SEP trace window
     @try {
         BOOL need = NO;
         @synchronized (@"ARAfds") { need = (!gAfds && !gAfdsMinting); }
         if (need) {
             NSString *logKey = nil, *bagJSON = nil, *adamId = nil;
+            id bagObj = nil;
             @try { id lk = [self valueForKey:@"logKey"]; if ([lk isKindOfClass:[NSString class]]) logKey = lk; }
             @catch (__unused NSException *e) {}
+            id bagInner = nil;
             @try {
                 id bag = [self valueForKey:@"bag"];
-                if ([bag isKindOfClass:[NSDictionary class]] && [NSJSONSerialization isValidJSONObject:bag]) {
-                    NSData *bd = [NSJSONSerialization dataWithJSONObject:bag options:0 error:NULL];
+                bagObj = bag; bagInner = bag;
+                NSDictionary *bagd = ARBagToDict(bag, 0);
+                if (bagd.count && [NSJSONSerialization isValidJSONObject:bagd]) {
+                    NSData *bd = [NSJSONSerialization dataWithJSONObject:bagd options:0 error:NULL];
                     if (bd) bagJSON = [[NSString alloc] initWithData:bd encoding:NSUTF8StringEncoding];
                 }
             } @catch (__unused NSException *e) {}
@@ -2792,9 +3216,13 @@ static id hooked_fdsRunTask(id self, SEL _cmd) {
                     if (tail.length) adamId = tail;
                 }
             }
-            ar_log(@"AFDS ctx: logKey=%@ adamId=%@ bag=%@", logKey ?: @"", adamId ?: @"",
-                   bagJSON.length ? @"<json>" : @"<none>");
+            ar_log(@"AFDS ctx: logKey=%@ adamId=%@ bagClass=%@ inner=%@ bagJSON=%luB", logKey ?: @"", adamId ?: @"",
+                   bagObj ? NSStringFromClass([bagObj class]) : @"nil",
+                   bagInner ? NSStringFromClass([bagInner class]) : @"nil", (unsigned long)bagJSON.length);
+            if (!bagJSON.length && bagInner) { ARDumpBagClass(bagInner); ARSwizzleBagGetters(bagObj); }
             ARMintAfds(bagJSON, logKey, adamId);
+            static BOOL gEnableFPDIProbe = NO;  // synthetic probe disabled: not faithful + log spam
+            if (gEnableFPDIProbe) ARProbeFPDI();
         }
     } @catch (__unused NSException *e) {}
     return orig_fdsRunTask ? ((id (*)(id, SEL))orig_fdsRunTask)(self, _cmd) : nil;
@@ -2804,6 +3232,40 @@ static id hooked_fdsRunTask(id self, SEL _cmd) {
 // inject afds + the dialog's confirmed scalar buyParams + hasConfirmedPaymentSheet/
 // hasBeenAuthedForBuy/ageCheck into the plist body and set X-Apple-TID-Action:2 —
 // the recipe the real phone's authorized resubmit used (SEP afds, no password token).
+// IDFIX: present the real phone identity (matches the SEP/SAP + BAA cert) in
+// request bodies, so Apple verifies the SAP-encrypted password against a device
+// whose serial/guid actually match the SAP identity. Defaults decoded from the
+// phone BAA cert; overridable via config phoneSerial / phoneStoreGuid.
+static NSDictionary *ARFetchPhoneIdentity(void) {
+    static NSDictionary *gId=nil; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @try {
+            NSInteger st=-1;
+            NSData *r=ARHTTPGet([ARBaaBaseURL() stringByAppendingString:@"/v1/baa/identity"], &st);
+            if (st==200 && r) {
+                id j=[NSJSONSerialization JSONObjectWithData:r options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]]) { gId=[j copy]; ar_log(@"IDFIX fetched phone identity from BAA: serial=%@ guid=%@", j[@"serial"], j[@"guid"]); }
+            } else { ar_log(@"IDFIX identity fetch failed status=%ld", (long)st); }
+        } @catch (__unused NSException *e) {}
+    });
+    return gId;
+}
+static NSString *ARPhoneSerial(void) {
+    static NSString *v=nil; if (!v) {
+        id c=ARConfigDict()[@"phoneSerial"];
+        if ([c isKindOfClass:[NSString class]]&&[c length]) { v=[c copy]; return v; }
+        id sn=ARFetchPhoneIdentity()[@"serial"];
+        v=([sn isKindOfClass:[NSString class]]&&[sn length])?[sn copy]:@"F2MX5BCNJWLM";
+    } return v;
+}
+static NSString *ARPhoneGuid(void) {
+    static NSString *v=nil; if (!v) {
+        id c=ARConfigDict()[@"phoneStoreGuid"];
+        if ([c isKindOfClass:[NSString class]]&&[c length]) { v=[c copy]; return v; }
+        id g=ARFetchPhoneIdentity()[@"guid"];
+        v=([g isKindOfClass:[NSString class]]&&[g length])?[g copy]:@"00008015-0015699930F9A02E";
+    } return v;
+}
 static IMP orig_setHTTPBody = NULL;
 static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
     id newBody = body;
@@ -2815,16 +3277,63 @@ static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
         } @catch (__unused NSException *e) {}
         BOOL isBuy = u && ([u rangeOfString:@"buyProduct"].location != NSNotFound ||
                            [u rangeOfString:@"MZBuy"].location != NSNotFound);
+        if ([body isKindOfClass:[NSData class]]) {
+            @try {
+                id dd = [NSPropertyListSerialization propertyListWithData:body options:NSPropertyListMutableContainers format:NULL error:NULL];
+                if ([dd isKindOfClass:[NSDictionary class]] && [dd respondsToSelector:@selector(setObject:forKey:)]) {
+                    NSMutableDictionary *am = dd; BOOL ch=NO;
+                    if (ARIdSpoofMG()) {
+                    if ([am[@"serialNumber"] isKindOfClass:[NSString class]] && ![am[@"serialNumber"] isEqualToString:ARPhoneSerial()]) { am[@"serialNumber"]=ARPhoneSerial(); ch=YES; }
+                    if ([am[@"guid"] isKindOfClass:[NSString class]] && ![am[@"guid"] isEqualToString:ARPhoneGuid()]) { am[@"guid"]=ARPhoneGuid(); ch=YES; }
+                    }
+                    if (ch) { NSData *anb=[NSPropertyListSerialization dataWithPropertyList:am format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+                              if (anb) { newBody=anb; body=anb; ar_log(@"IDFIX body serial+guid -> phone (url=%@)", u ?: @"(nil)"); } }
+                }
+            } @catch (__unused NSException *e) {}
+        }
+        // DIAG: trace the request sequence across every injected process, and capture the
+        // body+headers of any authenticate/sign-in/authorize call (where the real Store
+        // credential is minted) so we can see what the native flow does around buyProduct.
+        if (u.length) {
+            BOOL authish = ([u rangeOfString:@"authenticate" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [u rangeOfString:@"signIn" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [u rangeOfString:@"sign-in" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [u rangeOfString:@"authorize" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [u rangeOfString:@"MZFinance" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [u rangeOfString:@"parentalControls" options:NSCaseInsensitiveSearch].location != NSNotFound);
+            if (isBuy || authish) ar_log(@"REQ url=%@%@", u, authish ? @" [AUTH]" : @"");
+            if (authish) { @try {
+                NSMutableString *dump = [NSMutableString string];
+                [dump appendFormat:@"URL: %@\n", u];
+                id hdrs = ((id (*)(id, SEL))objc_msgSend)(self, @selector(allHTTPHeaderFields));
+                [dump appendFormat:@"HEADERS: %@\n", hdrs ? [hdrs description] : @"<none>"];
+                NSData *bd = [body isKindOfClass:[NSData class]] ? body : nil;
+                NSString *bs = nil;
+                if (bd) { @try { id o = [NSPropertyListSerialization propertyListWithData:bd options:0 format:NULL error:NULL]; if (o) bs = [o description]; } @catch (__unused NSException *e) {}
+                          if (!bs) { @try { bs = [[NSString alloc] initWithData:bd encoding:NSUTF8StringEncoding]; } @catch (__unused NSException *e) {} } }
+                [dump appendFormat:@"BODY: %@\n", bs ?: @"<binary>"];
+                [dump writeToFile:AUTHREQ_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            } @catch (__unused NSException *e) {} }
+        }
         if (isBuy) {
             NSData *d = [body isKindOfClass:[NSData class]] ? body : nil;
-            NSString *afds = nil, *dlg = nil;
+            NSString *afds = nil, *dlg = nil, *kbsync = nil;
             @synchronized (@"ARAfds") { afds = gAfds; }
+            @synchronized (@"ARKbsync") { kbsync = gKbsync; }
+            if (!kbsync) ARFetchKbsync();
+            if (!gXToken) ARFetchXToken();
+            if (!gCookies) ARFetchCookies();
             @synchronized (@"ARAuthRelay") { dlg = gDlgBuyParams; }
             id dict = d ? [NSPropertyListSerialization propertyListWithData:d
                               options:NSPropertyListMutableContainers format:NULL error:NULL] : nil;
             if ([dict isKindOfClass:[NSDictionary class]] &&
                 [dict respondsToSelector:@selector(setObject:forKey:)]) {
                 NSMutableDictionary *m = dict;
+                if (!afds) {
+                    NSString *aid = [m[@"appAdamId"] isKindOfClass:[NSString class]] ? m[@"appAdamId"]
+                                  : ([m[@"salableAdamId"] isKindOfClass:[NSString class]] ? m[@"salableAdamId"] : nil);
+                    ARMintAfds(nil, nil, aid);   // real-time /v1/afds/auto; guarded, async
+                }
                 // iOS-16 store-flow spoof: present as the phone (iPhone10,5 / iOS 16.7.16) so the
                 // server serves the afds+kbsync flow, NOT the iOS-27 buyTokens/privacy-pass flow
                 // that the iOS-16 phone cannot produce. Applied to EVERY buyProduct so even the
@@ -2846,6 +3355,10 @@ static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
                     [m removeObjectForKey:@"publicInputComponents"];
                     [m removeObjectForKey:@"ad-network"];
                     m[@"ad-networks"] = @"(  )";
+                    @try {
+                        NSString *devId = ((NSString *(*)(id, SEL, id))objc_msgSend)(self, @selector(valueForHTTPHeaderField:), @"X-Mme-Device-Id");
+                        if (devId.length) m[@"guid"] = devId;   // match the afds-attested device
+                    } @catch (__unused NSException *e) {}
                 }
                 int overlaid = 0;
                 if (dlg.length) {
@@ -2865,19 +3378,89 @@ static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
                 }
                 NSString *ptok = nil;
                 @synchronized (@"ARAuthWait") { ptok = gAuthToken; }
+                if (!ptok.length) {
+                    NSString *dsFromFile = nil;
+                    NSString *fileTok = ARReadPwTok(&dsFromFile);
+                    if (fileTok.length) {
+                        @synchronized (@"ARAuthWait") { gAuthToken = [fileTok copy]; if (dsFromFile.length) gAuthDsid = [dsFromFile copy]; }
+                        ptok = fileTok;
+                        ar_log(@"AUTHZ passwordToken loaded from relay file (len=%lu)", (unsigned long)fileTok.length);
+                    }
+                }
                 BOOL injected = NO;
-                if (afds.length) {
+                if (gBuySpoof16) {
+                    // iOS-16 spoof path: match the phone's WORKING request = afds + kbsync
+                    // (+ auth flags), NO passwordToken (the phone sends none with kbsync).
+                    if (afds.length || kbsync.length || ptok.length) {
+                        m[@"hasConfirmedPaymentSheet"] = @"true";
+                        m[@"hasBeenAuthedForBuy"] = @"true";
+                        m[@"ageCheck"] = @"true";
+                        if (afds.length)   m[@"afds"]   = afds;
+                        if (kbsync.length) m[@"kbsync"] = kbsync;
+                        if (kbsync.length) [m removeObjectForKey:@"passwordToken"];
+                        else if (ptok.length) m[@"passwordToken"] = ptok;
+                        injected = YES;
+                    }
+                } else if (dlg.length) {
+                    // Path A — native iOS-27 resubmit: send back EXACTLY what the server handed us in
+                    // okButtonAction.buyParams. The scalar overlay above already set confirmedPaymentUUID
+                    // + isInApp + the auth flags; the structured buyTokens/publicInputComponents/
+                    // buySignatureTypes stay as the original plist arrays. The server's buyParams carry
+                    // NO passwordToken and DROP kbsync, so match that exactly.
                     m[@"hasConfirmedPaymentSheet"] = @"true";
                     m[@"hasBeenAuthedForBuy"] = @"true";
                     m[@"ageCheck"] = @"true";
-                    m[@"afds"] = afds;
-                    if (ptok.length) m[@"passwordToken"] = ptok;
+                    [m removeObjectForKey:@"kbsync"];
+                    if (ptok.length) { m[@"passwordToken"] = ptok; ar_log(@"BUYINJECT native passwordToken supplied (len=%lu)", (unsigned long)ptok.length); }
+                    else { [m removeObjectForKey:@"passwordToken"]; }
                     injected = YES;
                 }
+                if (ARDt1Store()) {
+                    NSString *devIdB = nil;
+                    @try { devIdB = ((NSString *(*)(id, SEL, id))objc_msgSend)(self, @selector(valueForHTTPHeaderField:), @"X-Mme-Device-Id"); } @catch (__unused NSException *e) {}
+                    NSString *g12 = ARStoreGuid12(devIdB ?: @"");
+                    if (g12.length) m[@"guid"] = g12;
+                    m[@"hasBeenAuthedForBuy"] = @"true";
+                    m[@"hasConfirmedPaymentSheet"] = @"true";
+                    m[@"ageCheck"] = @"true";
+                    [m removeObjectForKey:@"kbsync"];
+                    // dt:1 server replies MZCommerce.ASN.MissingPasswordToken (m-allowed=1, isFree=1):
+                    // supply the passwordToken (captured by the authDialog/authenticate hooks) instead of dropping it.
+                    if (ptok.length) { m[@"passwordToken"] = ptok; ar_log(@"BUYINJECT dt:1 passwordToken supplied (len=%lu)", (unsigned long)ptok.length); }
+                    else { [m removeObjectForKey:@"passwordToken"]; ar_log(@"BUYINJECT dt:1 no passwordToken yet (authenticate once, then retap Get)"); }
+                }
+                m[@"serialNumber"] = ARPhoneSerial();
+                m[@"guid"] = ARPhoneGuid();
+                ar_log(@"IDFIX buyProduct serial=%@ guid=%@", ARPhoneSerial(), ARPhoneGuid());
                 NSData *nb = [NSPropertyListSerialization dataWithPropertyList:m
                                  format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
                 if (nb) {
                     newBody = nb;
+                    @try { NSString *bodyStr = [[NSString alloc] initWithData:nb encoding:NSUTF8StringEncoding];
+                           if (bodyStr) [bodyStr writeToFile:BUYBODY_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL]; } @catch (__unused NSException *e) {}  // DIAG
+                    if (injected) { @try {
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
+                            @"2", @"X-Apple-TID-Action");
+                    } @catch (__unused NSException *e) {} }
+                    @try { // IDFIX: align buyProduct URL guid to the phone (match body + SAP)
+                        id urlo = ((id (*)(id, SEL))objc_msgSend)(self, @selector(URL));
+                        NSString *abs = [urlo respondsToSelector:@selector(absoluteString)] ? [urlo absoluteString] : nil;
+                        NSString *pg = ARPhoneGuid();
+                        if (pg.length && abs.length) {
+                            NSRange g = [abs rangeOfString:@"guid="];
+                            if (g.location != NSNotFound) {
+                                NSUInteger st = g.location + 5;
+                                NSRange amp = [abs rangeOfString:@"&" options:0 range:NSMakeRange(st, abs.length - st)];
+                                NSUInteger en = (amp.location == NSNotFound) ? abs.length : amp.location;
+                                if (![[abs substringWithRange:NSMakeRange(st, en-st)] isEqualToString:pg]) {
+                                    NSString *newAbs = [NSString stringWithFormat:@"%@%@%@", [abs substringToIndex:st], pg, [abs substringFromIndex:en]];
+                                    id nu = [NSURL URLWithString:newAbs];
+                                    if (nu) { ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setURL:), nu);
+                                              ar_log(@"IDFIX buyProduct URL guid -> %@", pg); }
+                                }
+                            }
+                        }
+                    } @catch (__unused NSException *e) {}
                     if (gBuySpoof16) { @try {
                         ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
                             @"AppStore/3.0 iOS/16.7.16 model/iPhone10,5 hwp/t8015 build/20H392 (6; dt:161) AMS/1", @"User-Agent");
@@ -2887,9 +3470,62 @@ static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
                             @"iPhone10,5 iPhone9,2", @"X-Apple-TA-Device");
                         ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
                             @"FB", @"X-Apple-TID-Action");
+                        @try {
+                            NSString *xt = nil; @synchronized (@"ARXToken") { xt = gXToken; }
+                            if (xt.length) { ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:), xt, @"X-Token");
+                                              ar_log(@"BUYINJECT X-Token set from phone media token (%lu)", (unsigned long)xt.length); }
+                        } @catch (__unused NSException *e) {}
+                        @try {
+                            NSString *ck = nil; @synchronized (@"ARCookies") { ck = gCookies; }
+                            if (ck.length) { ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:), ck, @"Cookie");
+                                              ar_log(@"BUYINJECT Cookie set from phone session (%lu)", (unsigned long)ck.length); }
+                        } @catch (__unused NSException *e) {}
+                        @try {
+                            NSString *devId = ((NSString *(*)(id, SEL, id))objc_msgSend)(self, @selector(valueForHTTPHeaderField:), @"X-Mme-Device-Id");
+                            id url = ((id (*)(id, SEL))objc_msgSend)(self, @selector(URL));
+                            NSString *abs = [url respondsToSelector:@selector(absoluteString)] ? [url absoluteString] : nil;
+                            if (devId.length && abs.length) {
+                                NSRange g = [abs rangeOfString:@"guid="];
+                                if (g.location != NSNotFound) {
+                                    NSUInteger st = g.location + 5;
+                                    NSRange amp = [abs rangeOfString:@"&" options:0 range:NSMakeRange(st, abs.length - st)];
+                                    NSUInteger en = (amp.location == NSNotFound) ? abs.length : amp.location;
+                                    NSString *newAbs = [NSString stringWithFormat:@"%@%@%@",
+                                        [abs substringToIndex:st], devId, [abs substringFromIndex:en]];
+                                    id nu = [NSURL URLWithString:newAbs];
+                                    if (nu) { ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setURL:), nu);
+                                              ar_log(@"BUYINJECT guid rewritten in URL -> %@", devId); }
+                                }
+                            }
+                        } @catch (__unused NSException *e) {}
                     } @catch (__unused NSException *e) {} }
+                    if (ARDt1Store()) { @try {
+                        ((void (*)(id, SEL, id, id))objc_msgSend)(self, @selector(setValue:forHTTPHeaderField:),
+                            @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)", @"User-Agent");
+                        NSString *devIdC = ((NSString *(*)(id, SEL, id))objc_msgSend)(self, @selector(valueForHTTPHeaderField:), @"X-Mme-Device-Id");
+                        NSString *g12 = ARStoreGuid12(devIdC ?: @"");
+                        id url = ((id (*)(id, SEL))objc_msgSend)(self, @selector(URL));
+                        NSString *abs = [url respondsToSelector:@selector(absoluteString)] ? [url absoluteString] : nil;
+                        if (g12.length && abs.length) {
+                            NSRange gg = [abs rangeOfString:@"guid="];
+                            if (gg.location != NSNotFound) {
+                                NSUInteger st = gg.location + 5;
+                                NSRange amp = [abs rangeOfString:@"&" options:0 range:NSMakeRange(st, abs.length - st)];
+                                NSUInteger en = (amp.location == NSNotFound) ? abs.length : amp.location;
+                                NSString *newAbs = [NSString stringWithFormat:@"%@%@%@", [abs substringToIndex:st], g12, [abs substringFromIndex:en]];
+                                id nu = [NSURL URLWithString:newAbs];
+                                if (nu) ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setURL:), nu);
+                            }
+                        }
+                        ar_log(@"BUYINJECT dt:1 MacAppStore UA + guid12=%@", g12);
+                    } @catch (__unused NSException *e) {} }
+                    @try { id bh = ((id (*)(id, SEL))objc_msgSend)(self, @selector(allHTTPHeaderFields));
+                           if (bh) [[bh description] writeToFile:BUYHDR_PATH atomically:YES encoding:NSUTF8StringEncoding error:NULL]; } @catch (__unused NSException *e) {}  // DIAG headers
                     ar_log(@"BUYINJECT spoof16=%d: %@ (len %lu->%lu)", gBuySpoof16 ? 1 : 0,
-                           injected ? [NSString stringWithFormat:@"afds(%lu)+pwtok(%lu)+%d buyParams", (unsigned long)afds.length, (unsigned long)ptok.length, overlaid] : @"no afds yet",
+                           injected ? (gBuySpoof16
+                               ? [NSString stringWithFormat:@"afds(%lu)+kbsync(%lu)+pwtok(%lu)+%d buyParams", (unsigned long)afds.length, (unsigned long)kbsync.length, (unsigned long)ptok.length, overlaid]
+                               : [NSString stringWithFormat:@"NATIVE verbatim: %d dlg scalars, kbsync+pwtok dropped", overlaid])
+                               : @"observe (no dialog yet)",
                            (unsigned long)[d length], (unsigned long)nb.length);
                 }
             } else if (d) {
@@ -2906,6 +3542,402 @@ static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
     if (orig_setHTTPBody) ((void (*)(id, SEL, id))orig_setHTTPBody)(self, _cmd, newBody);
 }
 
+// ===== FDS-SEP PROBE (DIAG) =====
+// Force AFDS-V2 support -> YES so appstored attempts the SEP branch, and interpose the
+// Security C primitives (scoped to a short FDS time window) to reveal the keychain label
+// + signature algorithm the V2 branch uses -- the exact op to bridge to the phone (BAA-style).
+static BOOL hooked_devSupportsAFDS(id self, SEL _cmd) { ar_log(@"FDSSEP deviceSupportsAFDSValues -> forced YES"); return YES; }
+static BOOL hooked_devSupportsAFDSV2(id self, SEL _cmd) { ar_log(@"FDSSEP deviceSupportsAFDSValuesV2 -> forced YES"); return YES; }
+static BOOL hooked_devSupportsAFDSV2Bag(id self, SEL _cmd, id bag, id logKey) { ar_log(@"FDSSEP deviceSupportsAFDSV2WithBag:logKey: bag=%@ -> forced YES", bag ? NSStringFromClass([bag class]) : @"nil"); return YES; }
+static IMP orig_devSupportsAFDS = NULL, orig_devSupportsAFDSV2 = NULL, orig_devSupportsAFDSV2Bag = NULL;
+static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *) = NULL;
+static CFDataRef (*orig_SecKeyCreateSignature)(SecKeyRef, SecKeyAlgorithm, CFDataRef, CFErrorRef *) = NULL;
+static CFDataRef (*orig_SecKeyCreateDecryptedData)(SecKeyRef, SecKeyAlgorithm, CFDataRef, CFErrorRef *) = NULL;
+static CFDataRef (*orig_SecKeyCreateEncryptedData)(SecKeyRef, SecKeyAlgorithm, CFDataRef, CFErrorRef *) = NULL;
+static SecKeyRef (*orig_SecKeyCreateWithData)(CFDataRef, CFDictionaryRef, CFErrorRef *) = NULL;
+static int (*orig_IOConnectCallMethod)(unsigned int, unsigned int, const unsigned long long *, unsigned int, const void *, unsigned long, unsigned long long *, unsigned int *, void *, unsigned long *) = NULL;
+static int (*orig_IOConnectCallStructMethod)(unsigned int, unsigned int, const void *, unsigned long, void *, unsigned long *) = NULL;
+static int (*orig_IOConnectCallScalarMethod)(unsigned int, unsigned int, const unsigned long long *, unsigned int, unsigned long long *, unsigned int *) = NULL;
+static int (*orig_IOConnectCallAsyncMethod)(unsigned int, unsigned int, unsigned int, unsigned long long *, unsigned int, const unsigned long long *, unsigned int, const void *, unsigned long, unsigned long long *, unsigned int *, void *, unsigned long *) = NULL;
+static int (*orig_IOConnectCallAsyncStructMethod)(unsigned int, unsigned int, unsigned int, unsigned long long *, unsigned int, const void *, unsigned long, void *, unsigned long *) = NULL;
+static int (*orig_DeviceIdentityIsSupported)(void *) = NULL;
+
+static OSStatus ar_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) {
+        @try {
+            NSDictionary *q = (__bridge NSDictionary *)query;
+            if ([q isKindOfClass:[NSDictionary class]]) {
+                id atag = q[(__bridge id)kSecAttrApplicationTag];
+                NSString *atagS = [atag isKindOfClass:[NSData class]]
+                    ? ([[NSString alloc] initWithData:atag encoding:NSUTF8StringEncoding] ?: [atag description])
+                    : [atag description];
+                ar_log(@"FDSSEP SecItemCopyMatching class=%@ labl=%@ atag=%@ klbl=%@",
+                       q[(__bridge id)kSecClass], q[(__bridge id)kSecAttrLabel], atagS,
+                       [q[(__bridge id)kSecAttrApplicationLabel] description]);
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return orig_SecItemCopyMatching ? orig_SecItemCopyMatching(query, result) : errSecInternalError;
+}
+
+static CFDataRef ar_SecKeyCreateSignature(SecKeyRef key, SecKeyAlgorithm algorithm,
+                                          CFDataRef dataToSign, CFErrorRef *error) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) {
+        @try {
+            ar_log(@"FDSSEP SecKeyCreateSignature algo=%@ dataLen=%ld",
+                   (__bridge NSString *)algorithm, dataToSign ? (long)CFDataGetLength(dataToSign) : -1);
+        } @catch (__unused NSException *e) {}
+    }
+    return orig_SecKeyCreateSignature ? orig_SecKeyCreateSignature(key, algorithm, dataToSign, error) : NULL;
+}
+static CFDataRef ar_SecKeyCreateDecryptedData(SecKeyRef key, SecKeyAlgorithm algorithm, CFDataRef in, CFErrorRef *error) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FDSSEP SecKeyCreateDecryptedData algo=%@", (__bridge NSString *)algorithm);
+    return orig_SecKeyCreateDecryptedData ? orig_SecKeyCreateDecryptedData(key, algorithm, in, error) : NULL;
+}
+static CFDataRef ar_SecKeyCreateEncryptedData(SecKeyRef key, SecKeyAlgorithm algorithm, CFDataRef in, CFErrorRef *error) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FDSSEP SecKeyCreateEncryptedData algo=%@", (__bridge NSString *)algorithm);
+    return orig_SecKeyCreateEncryptedData ? orig_SecKeyCreateEncryptedData(key, algorithm, in, error) : NULL;
+}
+static SecKeyRef ar_SecKeyCreateWithData(CFDataRef d, CFDictionaryRef attrs, CFErrorRef *error) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FDSSEP SecKeyCreateWithData");
+    return orig_SecKeyCreateWithData ? orig_SecKeyCreateWithData(d, attrs, error) : NULL;
+}
+static int ar_IOConnectCallMethod(unsigned int conn, unsigned int selx, const unsigned long long *in, unsigned int inCnt, const void *inS, unsigned long inSCnt, unsigned long long *out, unsigned int *outCnt, void *outS, unsigned long *outSCnt) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FPDIKIT IOConnectCallMethod conn=%u sel=%u inCnt=%u inSCnt=%lu", conn, selx, inCnt, inSCnt);
+    return orig_IOConnectCallMethod ? orig_IOConnectCallMethod(conn, selx, in, inCnt, inS, inSCnt, out, outCnt, outS, outSCnt) : -1;
+}
+static int ar_IOConnectCallStructMethod(unsigned int conn, unsigned int selx, const void *inS, unsigned long inSCnt, void *outS, unsigned long *outSCnt) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FPDIKIT IOConnectCallStructMethod conn=%u sel=%u inSCnt=%lu", conn, selx, inSCnt);
+    return orig_IOConnectCallStructMethod ? orig_IOConnectCallStructMethod(conn, selx, inS, inSCnt, outS, outSCnt) : -1;
+}
+static int ar_IOConnectCallScalarMethod(unsigned int conn, unsigned int selx, const unsigned long long *in, unsigned int inCnt, unsigned long long *out, unsigned int *outCnt) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FPDIKIT IOConnectCallScalarMethod conn=%u sel=%u inCnt=%u", conn, selx, inCnt);
+    return orig_IOConnectCallScalarMethod ? orig_IOConnectCallScalarMethod(conn, selx, in, inCnt, out, outCnt) : -1;
+}
+static int ar_DeviceIdentityIsSupported(void *a) {
+    int real = orig_DeviceIdentityIsSupported ? orig_DeviceIdentityIsSupported(a) : -1;
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FPGATE DeviceIdentityIsSupported real=%d -> forced 1", real);
+    return 1;   // force "supported" so the FPDI flow proceeds to the session/crypto
+}
+static int ar_IOConnectCallAsyncMethod(unsigned int conn, unsigned int selx, unsigned int wp, unsigned long long *ref, unsigned int refCnt, const unsigned long long *in, unsigned int inCnt, const void *inS, unsigned long inSCnt, unsigned long long *out, unsigned int *outCnt, void *outS, unsigned long *outSCnt) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FPDIKIT IOConnectCallAsyncMethod conn=%u sel=%u inCnt=%u inSCnt=%lu", conn, selx, inCnt, inSCnt);
+    return orig_IOConnectCallAsyncMethod ? orig_IOConnectCallAsyncMethod(conn,selx,wp,ref,refCnt,in,inCnt,inS,inSCnt,out,outCnt,outS,outSCnt) : -1;
+}
+static int ar_IOConnectCallAsyncStructMethod(unsigned int conn, unsigned int selx, unsigned int wp, unsigned long long *ref, unsigned int refCnt, const void *inS, unsigned long inSCnt, void *outS, unsigned long *outSCnt) {
+    if (CFAbsoluteTimeGetCurrent() < gFdsWinUntil) ar_log(@"FPDIKIT IOConnectCallAsyncStructMethod conn=%u sel=%u inSCnt=%lu", conn, selx, inSCnt);
+    return orig_IOConnectCallAsyncStructMethod ? orig_IOConnectCallAsyncStructMethod(conn,selx,wp,ref,refCnt,inS,inSCnt,outS,outSCnt) : -1;
+}
+// ===== end FDS-SEP PROBE =====
+
+// ===== FPDI (FairPlay Device Identity = afds) TRACE =====
+// AMSFairPlayDeviceIdentitySession is the SEP-backed FairPlay handshake that produces the
+// afds / X-Apple-FPDISignature. The guest SEP has no FairPlay identity, so these fail here;
+// the phone's does. Trace where it breaks, to bridge the failing op(s) to the phone.
+static IMP o_fpdiInitL = NULL, o_fpdiCreation = NULL, o_fpdiInitData = NULL, o_fpdiSetup = NULL, o_fpdiSign = NULL;
+static IMP o_fpdiHeadersFor = NULL, o_fpdiInitSess = NULL;
+static id h_fpdiInitL(id self, SEL _cmd, long long level, NSError **err) {
+    id r = o_fpdiInitL ? ((id (*)(id, SEL, long long, NSError **))o_fpdiInitL)(self, _cmd, level, err) : nil;
+    ar_log(@"FPDI initWithLevel:%lld -> %@ err=%@", level, r ? @"session" : @"nil", (err && *err) ? [*err description] : @"nil");
+    return r;
+}
+static NSData *h_fpdiCreation(id self, SEL _cmd, NSError **err) {
+    NSData *r = o_fpdiCreation ? ((NSData *(*)(id, SEL, NSError **))o_fpdiCreation)(self, _cmd, err) : nil;
+    ar_log(@"FPDI creationData -> %luB err=%@", (unsigned long)r.length, (err && *err) ? [*err description] : @"nil");
+    return r;
+}
+static NSData *h_fpdiInitData(id self, SEL _cmd, NSData *resp, NSError **err) {
+    NSData *r = o_fpdiInitData ? ((NSData *(*)(id, SEL, NSData *, NSError **))o_fpdiInitData)(self, _cmd, resp, err) : nil;
+    ar_log(@"FPDI initData(resp=%luB) -> %luB err=%@", (unsigned long)resp.length, (unsigned long)r.length, (err && *err) ? [*err description] : @"nil");
+    return r;
+}
+static BOOL h_fpdiSetup(id self, SEL _cmd, NSData *resp, NSError **err) {
+    BOOL r = o_fpdiSetup ? ((BOOL (*)(id, SEL, NSData *, NSError **))o_fpdiSetup)(self, _cmd, resp, err) : NO;
+    ar_log(@"FPDI setupSession(resp=%luB) -> %d err=%@", (unsigned long)resp.length, r, (err && *err) ? [*err description] : @"nil");
+    return r;
+}
+static NSData *h_fpdiSign(id self, SEL _cmd, NSData *data, NSError **err) {
+    NSData *r = o_fpdiSign ? ((NSData *(*)(id, SEL, NSData *, NSError **))o_fpdiSign)(self, _cmd, data, err) : nil;
+    ar_log(@"FPDI signatureForData(%luB) -> %luB err=%@", (unsigned long)data.length, (unsigned long)r.length, (err && *err) ? [*err description] : @"nil");
+    return r;
+}
+static void h_fpdiHeadersFor(id self, SEL _cmd, id req, id bag, id buyParams, id netProvider, id completion) {
+    // Do NOT wrap the completion: it is a Swift async closure (wrapping it breaks the ABI -> PAC fail).
+    // Record entry + dump the bag's FPDI config (bag is an ObjC AMSBag; safe to read). Forward untouched.
+    ar_log(@"FPDIREAL headersFor ENTER");
+    gFdsWinUntil = CFAbsoluteTimeGetCurrent() + 8.0;   // capture bag reads driving fpdiLevelFor
+    // (typed-probe removed: BAGK accessor hooks now log AMS's real bag reads)
+    if (o_fpdiHeadersFor) ((void(*)(id,SEL,id,id,id,id,id))o_fpdiHeadersFor)(self,_cmd,req,bag,buyParams,netProvider,completion);
+}
+static void h_fpdiInitSess(id self, SEL _cmd, id forArg, id buyParams, id reqMethod, id netProvider, id bag, id completion) {
+    ar_log(@"FPDIREAL initializeSessionFor ENTER");
+    if (o_fpdiInitSess) ((void(*)(id,SEL,id,id,id,id,id,id))o_fpdiInitSess)(self,_cmd,forArg,buyParams,reqMethod,netProvider,bag,completion);
+}
+static IMP o_sbagStr=NULL,o_sbagInt=NULL,o_sbagBool=NULL,o_sbagDict=NULL,o_sbagURL=NULL,o_sbagArr=NULL;
+static id h_sbagStr(id self,SEL _cmd,id key){ id r=o_sbagStr?((id(*)(id,SEL,id))o_sbagStr)(self,_cmd,key):nil; if(CFAbsoluteTimeGetCurrent()<gFdsWinUntil) ar_log(@"BAGK str[%@]=%@",key,r); return r; }
+static id h_sbagDict(id self,SEL _cmd,id key){ id r=o_sbagDict?((id(*)(id,SEL,id))o_sbagDict)(self,_cmd,key):nil; if(CFAbsoluteTimeGetCurrent()<gFdsWinUntil) ar_log(@"BAGK dict[%@]=%@",key,r?[r description]:@"nil"); return r; }
+static id h_sbagURL(id self,SEL _cmd,id key){ id r=o_sbagURL?((id(*)(id,SEL,id))o_sbagURL)(self,_cmd,key):nil; if(CFAbsoluteTimeGetCurrent()<gFdsWinUntil) ar_log(@"BAGK url[%@]=%@",key,r); return r; }
+static id h_sbagArr(id self,SEL _cmd,id key){ id r=o_sbagArr?((id(*)(id,SEL,id))o_sbagArr)(self,_cmd,key):nil; if(CFAbsoluteTimeGetCurrent()<gFdsWinUntil) ar_log(@"BAGK arr[%@]=%@",key,r?[r description]:@"nil"); return r; }
+static NSInteger h_sbagInt(id self,SEL _cmd,id key){ NSInteger r=o_sbagInt?((NSInteger(*)(id,SEL,id))o_sbagInt)(self,_cmd,key):0; if(CFAbsoluteTimeGetCurrent()<gFdsWinUntil) ar_log(@"BAGK int[%@]=%ld",key,(long)r); return r; }
+static BOOL h_sbagBool(id self,SEL _cmd,id key){ BOOL r=o_sbagBool?((BOOL(*)(id,SEL,id))o_sbagBool)(self,_cmd,key):NO; if(CFAbsoluteTimeGetCurrent()<gFdsWinUntil) ar_log(@"BAGK bool[%@]=%d",key,(int)r); return r; }
+static void ARDumpClass(const char *clsname) {
+    Class c = objc_getClass(clsname);
+    if (!c) { ar_log(@"FPDIDUMP %s -> (absent)", clsname); return; }
+    for (int pass = 0; pass < 2; pass++) {
+        Class target = (pass == 0) ? c : object_getClass(c); // instance, then class methods
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(target, &n);
+        NSMutableArray *names = [NSMutableArray array];
+        for (unsigned int i = 0; i < n; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            [names addObject:[NSString stringWithUTF8String:sn]];
+        }
+        if (ms) free(ms);
+        [names sortUsingSelector:@selector(compare:)];
+        // chunk to keep log lines readable
+        NSMutableString *line = [NSMutableString string];
+        for (NSString *nm in names) {
+            if (line.length + nm.length > 480) { ar_log(@"FPDIDUMP %s %@: %@", clsname, pass==0?@"-":@"+", line); line = [NSMutableString string]; }
+            [line appendFormat:@"%@ ", nm];
+        }
+        if (line.length) ar_log(@"FPDIDUMP %s %@: %@", clsname, pass==0?@"-":@"+", line);
+    }
+}
+static void ARDumpFPDICode(void);
+static void ARDumpAMSText(void);
+static void ARInstallFPDITrace(void) {
+    static BOOL done = NO;
+    if (done) return;
+    Class fp = NSClassFromString(@"AMSFairPlayDeviceIdentitySession");
+    if (!fp) return;
+    done = YES;
+    ARDumpClass("AMSFairPlayDeviceIdentityProvider");
+    ARDumpClass("AMSFairPlayDeviceIdentitySession");
+    ARDumpClass("AMSFairPlayDeviceIdentity");
+    ARDumpClass("AMSFairPlayDeviceIdentityManager");
+    ARDumpClass("AMSSendableBag");
+    ARDumpClass("AMSBag");
+    ARDumpClass("AMSBridgedBagValue");
+    ARReplaceInstanceMethod(fp, NSSelectorFromString(@"initWithLevel:error:"), (IMP)h_fpdiInitL, (IMP *)&o_fpdiInitL);
+    ARReplaceInstanceMethod(fp, NSSelectorFromString(@"creationDataWithError:"), (IMP)h_fpdiCreation, (IMP *)&o_fpdiCreation);
+    ARReplaceInstanceMethod(fp, NSSelectorFromString(@"initializationDataWithCreationResponseData:error:"), (IMP)h_fpdiInitData, (IMP *)&o_fpdiInitData);
+    ARReplaceInstanceMethod(fp, NSSelectorFromString(@"setupSessionWithInitializationResponseData:error:"), (IMP)h_fpdiSetup, (IMP *)&o_fpdiSetup);
+    ARReplaceInstanceMethod(fp, NSSelectorFromString(@"signatureForData:error:"), (IMP)h_fpdiSign, (IMP *)&o_fpdiSign);
+    ar_log(@"FPDI session trace hooks installed on AMSFairPlayDeviceIdentitySession");
+    Class fpi = NSClassFromString(@"AMSFairPlayDeviceIdentity");
+    if (fpi) {
+        ARReplaceInstanceMethod(fpi, NSSelectorFromString(@"headersFor:bag:buyParams:networkProvider:completionHandler:"), (IMP)h_fpdiHeadersFor, (IMP *)&o_fpdiHeadersFor);
+        ARReplaceInstanceMethod(fpi, NSSelectorFromString(@"initializeSessionFor:buyParams:requestMethod:networkProvider:bag:completionHandler:"), (IMP)h_fpdiInitSess, (IMP *)&o_fpdiInitSess);
+        ar_log(@"FPDIREAL hooks installed on AMSFairPlayDeviceIdentity");
+    }
+    Class sbag = NSClassFromString(@"AMSSendableBag");
+    if (sbag) {
+        ARReplaceInstanceMethod(sbag, @selector(stringForKey:),     (IMP)h_sbagStr,  (IMP*)&o_sbagStr);
+        ARReplaceInstanceMethod(sbag, @selector(dictionaryForKey:), (IMP)h_sbagDict, (IMP*)&o_sbagDict);
+        ARReplaceInstanceMethod(sbag, @selector(URLForKey:),        (IMP)h_sbagURL,  (IMP*)&o_sbagURL);
+        ARReplaceInstanceMethod(sbag, @selector(arrayForKey:),      (IMP)h_sbagArr,  (IMP*)&o_sbagArr);
+        ARReplaceInstanceMethod(sbag, @selector(integerForKey:),    (IMP)h_sbagInt,  (IMP*)&o_sbagInt);
+        ARReplaceInstanceMethod(sbag, @selector(boolForKey:),       (IMP)h_sbagBool, (IMP*)&o_sbagBool);
+        ar_log(@"BAGK accessor hooks installed on AMSSendableBag");
+    }
+}
+
+// Force-drive the FPDI session on the guest to learn what signatureForData:/creationData
+// call underneath and where they fail (the guest has the class but no SEP FairPlay identity).
+static void ARProbeFPDI(void) {
+    static BOOL done = NO;
+    if (done) return; done = YES;
+    Class fp = NSClassFromString(@"AMSFairPlayDeviceIdentitySession");
+    if (!fp) { ar_log(@"FPDIPROBE class absent"); return; }
+    gFdsWinUntil = CFAbsoluteTimeGetCurrent() + 20.0;   // open SecKey (fishhook) trace window
+    NSData *dummy = [@"0123456789abcdef0123456789abcdef" dataUsingEncoding:NSUTF8StringEncoding];
+    for (long long lvl = 0; lvl <= 3; lvl++) {
+        @try {
+            NSError *err = nil;
+            id sess = ((id (*)(id, SEL))objc_msgSend)(fp, @selector(alloc));
+            sess = ((id (*)(id, SEL, long long, NSError **))objc_msgSend)(sess, @selector(initWithLevel:error:), lvl, &err);
+            ar_log(@"FPDIPROBE lvl=%lld init -> %@ err=%@", lvl, sess ? @"ok" : @"nil", err ? [err description] : @"nil");
+            if (!sess) continue;
+            NSError *e2 = nil;
+            id creation = ((id (*)(id, SEL, NSError **))objc_msgSend)(sess, @selector(creationDataWithError:), &e2);
+            ar_log(@"FPDIPROBE lvl=%lld creationData -> %luB err=%@", lvl, (unsigned long)[creation length], e2 ? [e2 description] : @"nil");
+            NSError *e3 = nil;
+            id sig = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(sess, @selector(signatureForData:error:), dummy, &e3);
+            ar_log(@"FPDIPROBE lvl=%lld signatureForData(dummy) -> %luB err=%@", lvl, (unsigned long)[sig length], e3 ? [e3 description] : @"nil");
+        } @catch (__unused NSException *ex) { ar_log(@"FPDIPROBE lvl=%lld EXC %@", lvl, [ex reason]); }
+    }
+    ar_log(@"FPDIPROBE done");
+}
+// ===== end FPDI TRACE =====
+
+static BOOL ARIdSpoofMG(void) {
+    static BOOL loaded=NO, on=YES;
+    if (!loaded) { id v=ARConfigDict()[@"idSpoofMG"]; if (v) on=[v boolValue]; loaded=YES; }
+    return on;
+}
+// Root device-identity spoof: libMobileGestalt is the source AMS/StoreKit reads for
+// the serial + chip/ecid that end up in the auth/native + buyProduct bodies. Rebind
+// MGCopyAnswer so every consumer sees the phone identity (matches SAP/BAA). Only 3
+// keys overridden; everything else passes through. Gated by idSpoofMG.
+static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef) = NULL;
+static CFTypeRef ar_MGCopyAnswer(CFStringRef prop) {
+    @try {
+        if (ARIdSpoofMG() && prop) {
+            char buf[80]={0};
+            if (CFStringGetCString(prop, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                if (strcmp(buf,"SerialNumber")==0) {
+                    NSString *sn=ARPhoneSerial();
+                    if (sn.length) { ar_log(@"MGSPOOF SerialNumber -> %@", sn); return (CFTypeRef)CFBridgingRetain([sn copy]); }
+                } else if (strcmp(buf,"UniqueDeviceID")==0) {
+                    NSString *g=ARPhoneGuid();
+                    if (g.length) { ar_log(@"MGSPOOF UniqueDeviceID -> %@", g); return (CFTypeRef)CFBridgingRetain([g copy]); }
+                } else if (strcmp(buf,"ChipID")==0) {
+                    id ch=ARFetchPhoneIdentity()[@"chip"];
+                    if ([ch isKindOfClass:[NSString class]] && [ch length]) { long long v=strtoll([ch UTF8String],NULL,16); ar_log(@"MGSPOOF ChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); }
+                } else if (strcmp(buf,"UniqueChipID")==0) {
+                    id ec=ARFetchPhoneIdentity()[@"ecid"];
+                    if ([ec isKindOfClass:[NSString class]] && [ec length]) { long long v=strtoll([ec UTF8String],NULL,16); ar_log(@"MGSPOOF UniqueChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); }
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_MGCopyAnswer ? orig_MGCopyAnswer(prop) : NULL;
+}
+static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef, void *, void *) = NULL;
+static CFTypeRef ar_MGCopyAnswerWithError(CFStringRef prop, void *a1, void *a2) {
+    @try {
+        if (ARIdSpoofMG() && prop) {
+            char buf[80]={0};
+            if (CFStringGetCString(prop, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                if (strcmp(buf,"SerialNumber")==0) { NSString *sn=ARPhoneSerial(); if (sn.length) { ar_log(@"MGSPOOF(E) SerialNumber -> %@", sn); return (CFTypeRef)CFBridgingRetain([sn copy]); } }
+                else if (strcmp(buf,"UniqueDeviceID")==0) { NSString *g=ARPhoneGuid(); if (g.length) { ar_log(@"MGSPOOF(E) UniqueDeviceID -> %@", g); return (CFTypeRef)CFBridgingRetain([g copy]); } }
+                else if (strcmp(buf,"ChipID")==0) { id ch=ARFetchPhoneIdentity()[@"chip"]; if ([ch isKindOfClass:[NSString class]] && [ch length]) { long long v=strtoll([ch UTF8String],NULL,16); ar_log(@"MGSPOOF(E) ChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); } }
+                else if (strcmp(buf,"UniqueChipID")==0) { id ec=ARFetchPhoneIdentity()[@"ecid"]; if ([ec isKindOfClass:[NSString class]] && [ec length]) { long long v=strtoll([ec UTF8String],NULL,16); ar_log(@"MGSPOOF(E) UniqueChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); } }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_MGCopyAnswerWithError ? orig_MGCopyAnswerWithError(prop,a1,a2) : NULL;
+}
+typedef void (*ARMSHookFunction_t)(void *, void *, void **);
+static void ARInstallMGSpoof(void) {
+    static BOOL done=NO;
+    if (done || !ARIdSpoofMG()) return;
+    done=YES;
+    (void)ARPhoneSerial(); (void)ARFetchPhoneIdentity();  // prewarm so the hook never blocks
+    // Primary: ellekit MSHookFunction inline hook (patches the prologue), which
+    // ALSO catches shared-cache-internal callers (AMS/AuthKit C code -> MG) that
+    // fishhook cannot rebind (intra-cache calls are direct bl, not via GOT). This
+    // is what finally makes auth/v1/native read serial/guid as the phone.
+    ARMSHookFunction_t MSHook = NULL;
+    void *ekh = NULL; const char *usedLib=NULL, *usedSym=NULL;
+    static char usedLibBuf[1024];
+    const char *syms[] = { "MSHookFunction", "EKHook", "SubHookFunction", "LHHookFunctions", NULL };
+    // Only libinjector is mapped in these processes; the hooking primitive lives
+    // in libellekit.dylib, which we load explicitly from the discovered jbroot.
+    char injectorPath[1024]; injectorPath[0]=0;
+    uint32_t ic = _dyld_image_count();
+    for (uint32_t i=0; i<ic && !MSHook; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        if (!(strcasestr(nm,"ellekit")||strcasestr(nm,"substrate")||strcasestr(nm,"libhooker")||strcasestr(nm,"substitute")||strcasestr(nm,"injector"))) continue;
+        if (!injectorPath[0]) { strlcpy(injectorPath, nm, sizeof(injectorPath)); }
+        void *h = dlopen(nm, RTLD_NOW|RTLD_GLOBAL);
+        for (int si=0; syms[si]; si++) {
+            void *fp = h ? dlsym(h, syms[si]) : NULL;
+            if (fp) { ar_log(@"MGSPOOF hooklib %s exports %s=%p", nm, syms[si], fp);
+                      if (!MSHook) { MSHook=(ARMSHookFunction_t)fp; ekh=h; strlcpy(usedLibBuf,nm,sizeof(usedLibBuf)); usedLib=usedLibBuf; usedSym=syms[si]; } }
+        }
+    }
+    // Derive <jbroot>/usr/lib/libellekit.dylib from the injector path and load it.
+    if (!MSHook && injectorPath[0]) {
+        const char *marker = strstr(injectorPath, "/usr/lib/");
+        const char *cand_names[] = { "libellekit.dylib", "ellekit/libellekit.dylib", "libsubstrate.dylib", NULL };
+        for (int ci=0; cand_names[ci] && !MSHook; ci++) {
+            char ekpath[1024]; ekpath[0]=0;
+            if (marker) { size_t n=(size_t)(marker-injectorPath)+strlen("/usr/lib/"); if (n<sizeof(ekpath)){ memcpy(ekpath,injectorPath,n); ekpath[n]=0; strlcat(ekpath,cand_names[ci],sizeof(ekpath)); } }
+            if (!ekpath[0]) continue;
+            void *h = dlopen(ekpath, RTLD_NOW|RTLD_GLOBAL);
+            if (!h) { ar_log(@"MGSPOOF ekdlopen %s FAILED (%s)", ekpath, dlerror()?:"?"); continue; }
+            for (int si=0; syms[si]; si++) { void *fp=dlsym(h,syms[si]);
+                if (fp){ ar_log(@"MGSPOOF ellekit %s exports %s=%p", ekpath, syms[si], fp);
+                         if(!MSHook){ MSHook=(ARMSHookFunction_t)fp; ekh=h; strlcpy(usedLibBuf,ekpath,sizeof(usedLibBuf)); usedLib=usedLibBuf; usedSym=syms[si]; } } }
+            if (!MSHook) ar_log(@"MGSPOOF ekdlopen %s ok but no hook symbol", ekpath);
+        }
+    }
+    if (!MSHook) { for (int si=0; syms[si] && !MSHook; si++){ void *fp=dlsym(RTLD_DEFAULT,syms[si]); if(fp){MSHook=(ARMSHookFunction_t)fp; usedSym=syms[si]; usedLib="(RTLD_DEFAULT)";} } }
+    void *mg  = dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+    void *mge = dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+    ar_log(@"MGSPOOF inline-probe hook=%p sym=%s lib=%s ekh=%p mg=%p mge=%p", (void*)MSHook, usedSym?:"(none)", usedLib?:"(none)", ekh, mg, mge);
+    BOOL inlined = NO;
+    if (MSHook && mg) {
+        MSHook(mg, (void *)ar_MGCopyAnswer, (void **)&orig_MGCopyAnswer);
+        if (mge) MSHook(mge, (void *)ar_MGCopyAnswerWithError, (void **)&orig_MGCopyAnswerWithError);
+        inlined = (orig_MGCopyAnswer != NULL);
+        ar_log(@"MGSPOOF inline applied via %s: orig_mg=%p orig_mge=%p inlined=%d", usedSym, (void*)orig_MGCopyAnswer, (void*)orig_MGCopyAnswerWithError, (int)inlined);
+    }
+    if (!inlined) {   // fallback: fishhook (cross-image stubs only)
+        struct rebinding mgrebs[2] = {
+            {"MGCopyAnswer", (void *)ar_MGCopyAnswer, (void **)&orig_MGCopyAnswer},
+            {"MGCopyAnswerWithError", (void *)ar_MGCopyAnswerWithError, (void **)&orig_MGCopyAnswerWithError},
+        };
+        int rb = rebind_symbols(mgrebs, 2);
+        ar_log(@"MGSPOOF fishhook fallback rc=%d", rb);
+    }
+    ar_log(@"MGSPOOF installed inline=%d (serial=%@ chip=%@ ecid=%@)", (int)inlined, ARPhoneSerial(), ARFetchPhoneIdentity()[@"chip"], ARFetchPhoneIdentity()[@"ecid"]);
+}
+static NSString *(*orig_ams_uniqueDeviceId)(id, SEL) = NULL;
+static NSString *hooked_ams_uniqueDeviceId(id self, SEL _cmd) {
+    if (ARIdSpoofMG()) { NSString *g=ARPhoneGuid(); if (g.length) { ar_log(@"AMSSPOOF +[AMSDevice uniqueDeviceId] -> %@", g); return g; } }
+    return orig_ams_uniqueDeviceId ? orig_ams_uniqueDeviceId(self, _cmd) : nil;
+}
+static NSString *(*orig_ams_serialNumber)(id, SEL) = NULL;
+static NSString *hooked_ams_serialNumber(id self, SEL _cmd) {
+    if (ARIdSpoofMG()) { NSString *sn=ARPhoneSerial(); if (sn.length) { ar_log(@"AMSSPOOF +[AMSDevice serialNumber] -> %@", sn); return sn; } }
+    return orig_ams_serialNumber ? orig_ams_serialNumber(self, _cmd) : nil;
+}
+static void ARInstallAMSDeviceSpoof(void) {
+    static BOOL done=NO; static int tries=0;
+    if (done || !ARIdSpoofMG()) return;
+    Class amsdev = NSClassFromString(@"AMSDevice");
+    if (!amsdev) {  // AMS loads lazily (esp. AppStore UI); retry until it appears
+        if (tries++ < 180) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.0*NSEC_PER_SEC)), dispatch_get_global_queue(0,0), ^{ ARInstallAMSDeviceSpoof(); });
+        return;
+    }
+    done=YES;
+    ARReplaceClassMethod(amsdev, NSSelectorFromString(@"uniqueDeviceId"), (IMP)hooked_ams_uniqueDeviceId, (IMP *)&orig_ams_uniqueDeviceId);
+    ARReplaceClassMethod(amsdev, NSSelectorFromString(@"serialNumber"), (IMP)hooked_ams_serialNumber, (IMP *)&orig_ams_serialNumber);
+    ar_log(@"AMSSPOOF AMSDevice uniqueDeviceId+serialNumber swizzled (tries=%d)", tries);
+}
+static BOOL (*orig_ams_setBodyParameters)(id, SEL, id, long, void *) = NULL;
+static BOOL hooked_ams_setBodyParameters(id self, SEL _cmd, id params, long enc, void *err) {
+    @try {
+        if (ARIdSpoofMG() && [params isKindOfClass:[NSDictionary class]]) {
+            BOOL need=NO;
+            if ([params[@"guid"] isKindOfClass:[NSString class]] && ![params[@"guid"] isEqualToString:ARPhoneGuid()]) need=YES;
+            if ([params[@"serialNumber"] isKindOfClass:[NSString class]] && ![params[@"serialNumber"] isEqualToString:ARPhoneSerial()]) need=YES;
+            if (need) {
+                NSMutableDictionary *m=[params mutableCopy];
+                if ([m[@"guid"] isKindOfClass:[NSString class]]) m[@"guid"]=ARPhoneGuid();
+                if ([m[@"serialNumber"] isKindOfClass:[NSString class]]) m[@"serialNumber"]=ARPhoneSerial();
+                ar_log(@"AMSBODY rewrote serial/guid -> phone (keys=%lu)", (unsigned long)[m count]);
+                params=m;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return orig_ams_setBodyParameters ? orig_ams_setBodyParameters(self, _cmd, params, enc, err) : NO;
+}
+static void ARInstallAMSBodyHook(void) {
+    static BOOL done=NO; static int tries=0;
+    if (done || !ARIdSpoofMG()) return;
+    Class c = NSClassFromString(@"NSMutableURLRequest");
+    SEL sl = NSSelectorFromString(@"ams_setBodyParameters:encoding:error:");
+    if (!c || !class_getInstanceMethod(c, sl)) {
+        if (tries++ < 180) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.0*NSEC_PER_SEC)), dispatch_get_global_queue(0,0), ^{ ARInstallAMSBodyHook(); });
+        return;
+    }
+    done=YES;
+    ARReplaceInstanceMethod(c, sl, (IMP)hooked_ams_setBodyParameters, (IMP *)&orig_ams_setBodyParameters);
+    ar_log(@"AMSBODY hook installed (ams_setBodyParameters)");
+}
 static void ARInstallBuyBodyObserve(void) {
     static BOOL bodyDone = NO, fdsDone = NO;
     if (!bodyDone) {
@@ -2913,6 +3945,8 @@ static void ARInstallBuyBodyObserve(void) {
         if (c) {
             ARReplaceInstanceMethod(c, NSSelectorFromString(@"setHTTPBody:"),
                                     (IMP)hooked_setHTTPBody, (IMP *)&orig_setHTTPBody);
+            gBuySpoof16 = [ARConfigDict()[@"buySpoof16"] boolValue];
+            ar_log(@"BUYSPOOF16 = %d (config buySpoof16)", gBuySpoof16 ? 1 : 0);
             bodyDone = YES;
             ar_log(@"BUYBODY observer installed");
         }
@@ -2922,8 +3956,30 @@ static void ARInstallBuyBodyObserve(void) {
         if (f) {
             ARReplaceInstanceMethod(f, NSSelectorFromString(@"runTask"),
                                     (IMP)hooked_fdsRunTask, (IMP *)&orig_fdsRunTask);
+            ARReplaceInstanceMethod(f, NSSelectorFromString(@"deviceSupportsAFDSValues"),
+                                    (IMP)hooked_devSupportsAFDS, (IMP *)&orig_devSupportsAFDS);
+            ARReplaceInstanceMethod(f, NSSelectorFromString(@"deviceSupportsAFDSValuesV2"),
+                                    (IMP)hooked_devSupportsAFDSV2, (IMP *)&orig_devSupportsAFDSV2);
+            Class fm = object_getClass(f);
+            if (fm) ARReplaceInstanceMethod(fm, NSSelectorFromString(@"deviceSupportsAFDSV2WithBag:logKey:"),
+                                    (IMP)hooked_devSupportsAFDSV2Bag, (IMP *)&orig_devSupportsAFDSV2Bag);
+            struct rebinding rebs[10] = {
+                {"SecItemCopyMatching",       (void *)ar_SecItemCopyMatching,       (void **)&orig_SecItemCopyMatching},
+                {"SecKeyCreateSignature",     (void *)ar_SecKeyCreateSignature,     (void **)&orig_SecKeyCreateSignature},
+                {"SecKeyCreateDecryptedData", (void *)ar_SecKeyCreateDecryptedData, (void **)&orig_SecKeyCreateDecryptedData},
+                {"SecKeyCreateEncryptedData", (void *)ar_SecKeyCreateEncryptedData, (void **)&orig_SecKeyCreateEncryptedData},
+                {"SecKeyCreateWithData",      (void *)ar_SecKeyCreateWithData,      (void **)&orig_SecKeyCreateWithData},
+                {"IOConnectCallMethod",       (void *)ar_IOConnectCallMethod,       (void **)&orig_IOConnectCallMethod},
+                {"IOConnectCallStructMethod", (void *)ar_IOConnectCallStructMethod, (void **)&orig_IOConnectCallStructMethod},
+                {"DeviceIdentityIsSupported", (void *)ar_DeviceIdentityIsSupported, (void **)&orig_DeviceIdentityIsSupported},
+                {"IOConnectCallAsyncMethod",  (void *)ar_IOConnectCallAsyncMethod,  (void **)&orig_IOConnectCallAsyncMethod},
+                {"IOConnectCallAsyncStructMethod", (void *)ar_IOConnectCallAsyncStructMethod, (void **)&orig_IOConnectCallAsyncStructMethod},
+            };
+            int rb = rebind_symbols(rebs, 10);
+            ar_log(@"FDSSEP fishhook rebind_symbols rc=%d (+DeviceIdentityIsSupported force)", rb);
             fdsDone = YES;
-            ar_log(@"AFDS runTask hook installed");
+            ARInstallFPDITrace();
+            ar_log(@"AFDS runTask hook installed + AFDS-V2 support forced YES (FDS-SEP probe)");
         }
     }
 }
@@ -3007,7 +4063,111 @@ static void ARImageLoadCb(const struct mach_header *mh, intptr_t slide) {
 
 #pragma mark - Install
 
+static sigjmp_buf gPatchJmp;
+static volatile sig_atomic_t gPatchFaulted;
+static void ARPatchSig(int s){ (void)s; gPatchFaulted=1; siglongjmp(gPatchJmp,1); }
+__attribute__((noinline)) static int ARPatchTarget(void){ __asm__ volatile("" ::: "memory"); return 1; }
+static void ARCodePatchProbe(void){
+    static BOOL done=NO; if(done) return; done=YES;
+    ar_log(@"CODEPATCH start (all CS bypasses on; granular, no sigsetjmp)");
+    int before=ARPatchTarget();
+    ar_log(@"CODEPATCH before=%d", before);
+    void*fn=ptrauth_strip((void*)&ARPatchTarget, ptrauth_key_function_pointer);
+    uintptr_t page=((uintptr_t)fn) & ~((uintptr_t)0x3fff);
+    kern_return_t kr=mach_vm_protect(mach_task_self(),(mach_vm_address_t)page,0x4000,0,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
+    ar_log(@"CODEPATCH vm_protect(rwx) kr=%d (%s) fn=%p", kr, mach_error_string(kr), fn);
+    if(kr!=KERN_SUCCESS){ ar_log(@"CODEPATCH stop: rwx refused"); return; }
+    uint32_t patch[2]={0x52800540u /*mov w0,#42*/, 0xd65f03c0u /*ret*/};
+    memcpy(fn, patch, sizeof(patch));
+    ar_log(@"CODEPATCH wrote 8 bytes");
+    sys_icache_invalidate(fn, sizeof(patch));
+    ar_log(@"CODEPATCH icache invalidated; calling patched fn...");
+    int after=ARPatchTarget();
+    ar_log(@"CODEPATCH after=%d -> %s", after, after==42?"EXECUTABLE CODE PATCH WORKS":"no change");
+}
+static const void* ARAMSBase(void){
+    uint32_t n=_dyld_image_count();
+    for(uint32_t i=0;i<n;i++){ const char*nm=_dyld_get_image_name(i); if(nm&&strstr(nm,"AppleMediaServices")) return _dyld_get_image_header(i); }
+    return NULL;
+}
+static void ARDumpIMP(const char*clsName,const char*selName){
+    Class c=objc_getClass(clsName); if(!c){ ar_log(@"FPDICODE %s absent",clsName); return; }
+    SEL sel=sel_registerName(selName);
+    IMP imp=class_getMethodImplementation(c,sel);
+    if(!imp){ ar_log(@"FPDICODE %s %s no-imp",clsName,selName); return; }
+    const void*base=ARAMSBase();
+    void*rawimp=ptrauth_strip((void*)imp, ptrauth_key_function_pointer);
+    long off=base?((long)(uintptr_t)rawimp-(long)(uintptr_t)base):-1;
+    struct sigaction sa,ob,os; memset(&sa,0,sizeof(sa)); sa.sa_handler=ARPatchSig; sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS,&sa,&ob); sigaction(SIGSEGV,&sa,&os);
+    if(sigsetjmp(gPatchJmp,1)==0){
+        volatile uint8_t*p=(volatile uint8_t*)rawimp; char hb[600]; int k=0;
+        for(int i=0;i<256 && k<596;i++){ static const char hx[]="0123456789abcdef"; uint8_t b=p[i]; hb[k++]=hx[b>>4]; hb[k++]=hx[b&15]; }
+        hb[k]=0;
+        ar_log(@"FPDICODE %s | %s | imp=%p amsoff=0x%lx | %s",clsName,selName,rawimp,off,hb);
+    } else {
+        ar_log(@"FPDICODE %s | %s | imp=%p amsoff=0x%lx | READ-FAULTED",clsName,selName,rawimp,off);
+    }
+    sigaction(SIGBUS,&ob,NULL); sigaction(SIGSEGV,&os,NULL);
+}
+static void ARDumpAMSText(void){
+    static BOOL d=NO; if(d)return; d=YES;
+    const void*base=ARAMSBase(); if(!base){ ar_log(@"AMSDUMP no base"); return; }
+    const char*path="/var/mobile/Library/Caches/amstext.bin";
+    FILE*fp=fopen(path,"wb"); if(!fp){ ar_log(@"AMSDUMP fopen fail errno=%d",errno); return; }
+    struct sigaction sa,ob,os; memset(&sa,0,sizeof(sa)); sa.sa_handler=ARPatchSig; sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS,&sa,&ob); sigaction(SIGSEGV,&sa,&os);
+    size_t len=0xA30000; const uint8_t*p=(const uint8_t*)base; size_t good=0;
+    static uint8_t buf[0x4000];
+    for(size_t off=0; off<len; off+=0x4000){
+        if(sigsetjmp(gPatchJmp,1)==0){ memcpy(buf,p+off,0x4000); good+=0x4000; }
+        else { memset(buf,0,0x4000); }
+        fwrite(buf,1,0x4000,fp);
+    }
+    sigaction(SIGBUS,&ob,NULL); sigaction(SIGSEGV,&os,NULL);
+    fclose(fp);
+    ar_log(@"AMSDUMP wrote %zu/%zu bytes to %s base=%p",good,len,path,base);
+}
+static void ARDumpFPDICode(void){
+    static BOOL d=NO; if(d)return; d=YES;
+    ar_log(@"FPDICODE AMS base=%p",ARAMSBase());
+    ARDumpIMP("AMSFairPlayDeviceIdentity","fpdiLevelFor:bag:buyParams:requestMethod:completionHandler:");
+    ARDumpIMP("AMSFairPlayDeviceIdentity","headersFor:bag:buyParams:networkProvider:completionHandler:");
+    ARDumpIMP("AMSFairPlayDeviceIdentity","initializeSessionFor:buyParams:requestMethod:networkProvider:bag:completionHandler:");
+    ARDumpIMP("AMSFairPlayDeviceIdentitySession","creationDataWithError:");
+    ARDumpIMP("AMSFairPlayDeviceIdentitySession","signatureForData:error:");
+}
 static void ARInstallHooks(void) {
+    // fairplaydeviceidentityd: the daemon that performs the FPDI (afds iOS-27) crypto.
+    // The guest's has no fpdi-rk-ucrt SEP key -> FPDICreate -44651. Trace its SecItem/
+    // SecKey/IOKit so we see exactly which key it looks up and which sign/selector it
+    // uses, to bridge that one op to the phone (which HAS fpdi-rk-ucrt + signs it).
+    {
+        const char *pn = getprogname() ?: "";
+        if (strstr(pn, "fairplayd")) {   // matches fairplayd AND fairplaydeviceidentityd
+            static BOOL fpdidDone = NO;
+            if (!fpdidDone) {
+                fpdidDone = YES;
+                struct rebinding rebs[11] = {
+                    {"SecItemCopyMatching",       (void *)ar_SecItemCopyMatching,       (void **)&orig_SecItemCopyMatching},
+                    {"SecKeyCreateSignature",     (void *)ar_SecKeyCreateSignature,     (void **)&orig_SecKeyCreateSignature},
+                    {"SecKeyCreateDecryptedData", (void *)ar_SecKeyCreateDecryptedData, (void **)&orig_SecKeyCreateDecryptedData},
+                    {"SecKeyCreateEncryptedData", (void *)ar_SecKeyCreateEncryptedData, (void **)&orig_SecKeyCreateEncryptedData},
+                    {"SecKeyCreateWithData",      (void *)ar_SecKeyCreateWithData,      (void **)&orig_SecKeyCreateWithData},
+                    {"IOConnectCallMethod",       (void *)ar_IOConnectCallMethod,       (void **)&orig_IOConnectCallMethod},
+                    {"IOConnectCallStructMethod", (void *)ar_IOConnectCallStructMethod, (void **)&orig_IOConnectCallStructMethod},
+                    {"IOConnectCallScalarMethod", (void *)ar_IOConnectCallScalarMethod, (void **)&orig_IOConnectCallScalarMethod},
+                    {"DeviceIdentityIsSupported", (void *)ar_DeviceIdentityIsSupported, (void **)&orig_DeviceIdentityIsSupported},
+                    {"IOConnectCallAsyncMethod",  (void *)ar_IOConnectCallAsyncMethod,  (void **)&orig_IOConnectCallAsyncMethod},
+                    {"IOConnectCallAsyncStructMethod", (void *)ar_IOConnectCallAsyncStructMethod, (void **)&orig_IOConnectCallAsyncStructMethod},
+                };
+                int rb = rebind_symbols(rebs, 11);
+                gFdsWinUntil = CFAbsoluteTimeGetCurrent() + 1.0e9;   // always-on trace in this daemon
+                ar_log(@"FPDID daemon trace armed (%s) rebind rc=%d", pn, rb);
+            }
+            return;   // nothing else to hook here
+        }
+    }
     ARBridgeBaseURL();
     ar_log(@"installing hooks (bridge=%@ heavy=%d)", ARBridgeBaseURL(), (int)ARIsHeavyProcess());
 
@@ -3053,6 +4213,28 @@ static void ARInstallHooks(void) {
         ARReplaceInstanceMethod(device, NSSelectorFromString(@"isStrongDeviceIdentitySupported"),
                                 (IMP)hooked_isStrongDeviceIdentitySupported,
                                 (IMP *)&orig_isStrongDeviceIdentitySupported);
+    }
+
+    if (ARPushRelay()) {
+        Class apsc = NSClassFromString(@"APSConnection");
+        if (apsc) {
+            ARReplaceInstanceMethod(apsc, @selector(publicToken),
+                                    (IMP)hooked_publicToken, (IMP *)&orig_publicToken);
+        } else {
+            ar_log(@"APSConnection not loaded yet (pushRelay)");
+        }
+    }
+
+    if (ARDt1Store()) {
+        Class amsua = NSClassFromString(@"AMSUserAgent");
+        if (amsua) {
+            if (!ARReplaceClassMethod(amsua, NSSelectorFromString(@"_sharedComponentFairPlayDeviceType"), (IMP)hooked_fp_devtype, (IMP *)&orig_fp_devtype))
+                ARReplaceInstanceMethod(amsua, NSSelectorFromString(@"_sharedComponentFairPlayDeviceType"), (IMP)hooked_fp_devtype, (IMP *)&orig_fp_devtype);
+        }
+        Class ssd = NSClassFromString(@"SSDevice");
+        if (ssd) {
+            ARReplaceInstanceMethod(ssd, NSSelectorFromString(@"_fairPlayDeviceTypeString"), (IMP)hooked_ss_fp_devtype, (IMP *)&orig_ss_fp_devtype);
+        }
     }
 
     Class req = NSClassFromString(@"NSMutableURLRequest");
@@ -3271,6 +4453,9 @@ static void ARInstallHooks(void) {
     // the App Store UI app, where AKAppleIDAuthenticationController lives).
     if (ARLogBuyProduct() && (ARIsStoreClient() || ARIsAppStoreUI())) { ARDumpAuthClasses(); ARInstallAuthObserve(); }
     if (ARLogBuyProduct() && ARIsStoreClient()) ARInstallBuyBodyObserve();
+    if (ARIsStoreClient() || ARIsAppStoreUI() || ARIsAccountDaemon()) ARInstallMGSpoof();
+    if (ARIsStoreClient() || ARIsAppStoreUI() || ARIsAccountDaemon()) ARInstallAMSDeviceSpoof();
+    if (ARIsStoreClient() || ARIsAppStoreUI() || ARIsAccountDaemon()) ARInstallAMSBodyHook();
 
     // App Store UI app: poll for and present the authorization password sheet that
     // appstored relays but cannot show itself. Self-gates on process + pref; the
