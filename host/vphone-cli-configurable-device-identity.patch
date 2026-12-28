@@ -1,0 +1,292 @@
+# vphone-cli-configurable-device-identity.patch
+#
+# Project : vphone-cli (the virtualizer). Apply from the vphone-cli repo root:
+#               git apply -p1 vphone-cli-configurable-device-identity.patch
+#           or  patch -p1 < vphone-cli-configurable-device-identity.patch
+#
+# Purpose : make the guest's reported device identity configurable at build/
+#           create time via environment variables, instead of the hardcoded
+#           "vphone-1337" (serial), "iPhone17,3" (product type/model), the
+#           0xFE01 chip half of the store guid, and the random ECID.
+#
+#           All defaults reproduce the stock vphone values, so with no variable
+#           set the output is identical to upstream.
+#
+# Files:
+#   VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
+#       - base `serial-number`                 -> VPHONE_DT_SERIAL
+#       - identity product-type (compatible[1], fdr/sub-product-type) -> VPHONE_DT_PRODUCT_TYPE
+#       - NEW optional root `chip-id` patch     -> VPHONE_DT_CHIP_ID (experimental)
+#   VPhoneExecutable/VPhoneCommand/FirmwarePatcher/CustomFirmware/CustomFirmwarePostRestoreDeviceTree.swift
+#       - post-restore root `model`             -> VPHONE_DT_PRODUCT_TYPE
+#   VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
+#       - guest ECID (inside the VZMacMachineIdentifier blob) -> VPHONE_ECID (experimental)
+#
+# Environment variables:
+#   VPHONE_DT_SERIAL        device-tree serial-number             (default vphone-1337)      [safe]
+#   VPHONE_DT_PRODUCT_TYPE  compatible[1], *-product-type, model  (default iPhone17,3)       [safe]
+#   VPHONE_DT_CHIP_ID       root chip-id, hex (0x..) or decimal   (default: 0xFE01 hardware) [EXPERIMENTAL]
+#   VPHONE_ECID             guest ECID, hex (0x..) or decimal     (default: random)          [EXPERIMENTAL]
+#
+# Store guid = <chip-id>-<ECID>. To present the host iPhone 8 Plus identity:
+#   export VPHONE_DT_SERIAL=F2MX5BCNJWLM
+#   export VPHONE_DT_PRODUCT_TYPE=iPhone10,5
+#   # experimental, may break boot - add only when testing the full guid:
+#   # export VPHONE_DT_CHIP_ID=0x8015
+#   # export VPHONE_ECID=0x0015699930F9A02E
+#   # -> guid becomes 00008015-0015699930F9A02E
+#
+# Notes / limits:
+#   - serial-number and product-type are userland identity surfaces (not in the
+#     restore-signed path), safe to change; the guest reports them via
+#     MobileGestalt, so they flow natively into Apple ID / store requests.
+#   - VPHONE_DT_CHIP_ID and VPHONE_ECID are boot/SEP-critical. BOTH must be set
+#     from the VERY FIRST `vm create` (before restore personalises SEP). The
+#     ECID lives inside the opaque VZMacMachineIdentifier blob (a bplist
+#     { "ECID": <int64> } in config.plist, no public setter); the patch decodes,
+#     rewrites and rebuilds it, then re-reads _ECID and ABORTS the boot if the
+#     result does not match the requested value (never boots a wrong identity).
+#     Changing either on an already-restored VM breaks SEP boot.
+#
+diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
+@@ -9,6 +9,36 @@
+ import Foundation
+ 
+ extension DeviceTreePatcher {
++
++    // MARK: - Configurable guest device identity (VPhoneCliAKD add-on) ---------
++    //
++    // Make the guest's reported device identity overridable at build time via
++    // environment variables, with no source edit. Each default reproduces the
++    // stock vphone value, so with nothing set the output is identical to
++    // upstream. Read by the device-tree property patches below.
++    //
++    //   VPHONE_DT_SERIAL        device-tree `serial-number`            (default: vphone-1337)
++    //   VPHONE_DT_PRODUCT_TYPE  compatible[1] / *-product-type / model (default: iPhone17,3)
++    //   VPHONE_DT_CHIP_ID       EXPERIMENTAL root `chip-id` override, hex (0x..) or
++    //                           decimal                                (default: unset = leave as-is)
++    //
++    // WARNING: VPHONE_DT_CHIP_ID is boot/SEP-sensitive. The store guid is
++    // <chip-id>-<ECID>; chip-id normally equals the hardware ApChipID (0xFE01 on
++    // vresearch101). Overriding only the device-tree property may not propagate
++    // everywhere and can break boot - leave it unset unless you are testing.
++    private static func vpIdentityEnv(_ name: String) -> String? {
++        guard let v = ProcessInfo.processInfo.environment[name], !v.isEmpty else { return nil }
++        return v
++    }
++    static var configuredSerialNumber: String { vpIdentityEnv("VPHONE_DT_SERIAL") ?? "vphone-1337" }
++    static var configuredProductType: String { vpIdentityEnv("VPHONE_DT_PRODUCT_TYPE") ?? "iPhone17,3" }
++    static var configuredChipID: UInt32? {
++        guard let s = vpIdentityEnv("VPHONE_DT_CHIP_ID") else { return nil }
++        let hex = s.hasPrefix("0x") || s.hasPrefix("0X")
++        return UInt32(hex ? String(s.dropFirst(2)) : s, radix: hex ? 16 : 10)
++    }
++    /// Bytes + NUL terminator, never below the stock 12-byte identity slot.
++    private static func identitySlotLength(_ s: String) -> Int { max(12, s.utf8.count + 1) }
+     /// Multi-string `compatible` blob used by patch #3 (root `compatible`).
+     ///
+     /// Original layout (48 bytes):
+@@ -31,12 +61,15 @@
+         var d = Data()
+         d.append(contentsOf: Array("VPHONE600AP".utf8))
+         d.append(0)
+-        d.append(contentsOf: Array("iPhone17,3".utf8))
++        d.append(contentsOf: Array(configuredProductType.utf8))
+         d.append(0)
+         d.append(contentsOf: Array("AppleVirtualPlatformARM".utf8))
+         d.append(0)
+-        // 11+1 + 10+1 + 23+1 = 47 bytes so far; pad with one NUL to 48.
+-        d.append(0)
++        // Pad the fixed 48-byte `compatible` slot with trailing NULs. Stock
++        // "iPhone17,3" gives 47 bytes + 1 pad; a configured product type must
++        // still fit the 48-byte slot.
++        precondition(d.count <= 48, "compatible blob \(d.count)B exceeds the 48B device-tree slot (VPHONE_DT_PRODUCT_TYPE too long)")
++        d.append(contentsOf: [UInt8](repeating: 0, count: 48 - d.count))
+         return d
+     }()
+ 
+@@ -44,15 +77,16 @@
+     /// Matches the pre-experimental set (serial-number, home-button-type,
+     /// artwork-device-subtype, island-notch-location) inherited from
+     /// scripts/dtree.py PATCHES.
+-    static let basePropertyPatches: [PropertyPatch] = [
++    static var basePropertyPatches: [PropertyPatch] {
++        var patches: [PropertyPatch] = [
+         PropertyPatch(
+             nodePath: ["device-tree"],
+             property: "serial-number",
+-            length: 12,
++            length: identitySlotLength(configuredSerialNumber),
+             flags: 0,
+-            value: .string("vphone-1337"),
++            value: .string(configuredSerialNumber),
+             patchID: "devicetree-cfw-serial_number",
+-            description: "Set serial number to vphone-1337",
++            description: "Set serial number to \(configuredSerialNumber)",
+         ),
+         PropertyPatch(
+             nodePath: ["device-tree", "buttons"],
+@@ -81,7 +115,22 @@
+             patchID: "devicetree-cfw-island_notch_location",
+             description: "Set island notch location to 144",
+         ),
+-    ]
++        ]
++        if let chip = configuredChipID {
++            // EXPERIMENTAL: override the device-tree root `chip-id` - the chip
++            // half of the store guid <chip-id>-<ECID>. Opt-in via VPHONE_DT_CHIP_ID.
++            patches.append(PropertyPatch(
++                nodePath: ["device-tree"],
++                property: "chip-id",
++                length: 4,
++                flags: 0,
++                value: .integer(UInt64(chip)),
++                patchID: "devicetree-akd-chip_id",
++                description: "EXPERIMENTAL: set chip-id to 0x\(String(chip, radix: 16))",
++            ))
++        }
++        return patches
++    }
+ 
+     /// Experimental identity-rewrite property patches. Applied only when
+     /// `includeIdentityPatches` is true — currently set only by the `.exp`
+@@ -145,11 +194,11 @@
+         PropertyPatch(
+             nodePath: ["device-tree", "product"],
+             property: "fdr-product-type",
+-            length: 12,
++            length: identitySlotLength(configuredProductType),
+             flags: 0,
+-            value: .string("iPhone17,3"),
++            value: .string(configuredProductType),
+             patchID: "devicetree-exp-product_fdr_product_type",
+-            description: "Set product/fdr-product-type to iPhone17,3 (was iPhone99,11)",
++            description: "Set product/fdr-product-type to \(configuredProductType) (was iPhone99,11)",
+         ),
+ 
+         // #11 — device-tree/product/sub-product-type "iPhone99,11" -> "iPhone17,3".
+@@ -158,11 +207,11 @@
+         PropertyPatch(
+             nodePath: ["device-tree", "product"],
+             property: "sub-product-type",
+-            length: 12,
++            length: identitySlotLength(configuredProductType),
+             flags: 0,
+-            value: .string("iPhone17,3"),
++            value: .string(configuredProductType),
+             patchID: "devicetree-exp-product_sub_product_type",
+-            description: "Set product/sub-product-type to iPhone17,3 (was iPhone99,11)",
++            description: "Set product/sub-product-type to \(configuredProductType) (was iPhone99,11)",
+         ),
+ 
+         // #12 — device-tree/product/unique-model "VPHONE600AP" -> "D47AP".
+diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/CustomFirmware/CustomFirmwarePostRestoreDeviceTree.swift b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/CustomFirmware/CustomFirmwarePostRestoreDeviceTree.swift
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/CustomFirmware/CustomFirmwarePostRestoreDeviceTree.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/CustomFirmware/CustomFirmwarePostRestoreDeviceTree.swift
+@@ -37,7 +37,7 @@
+ public enum CustomFirmwarePostRestoreDeviceTree {
+     // MARK: - Targets
+ 
+-    static let targetModel = "iPhone17,3"
++    static let targetModel = (ProcessInfo.processInfo.environment["VPHONE_DT_PRODUCT_TYPE"].flatMap { $0.isEmpty ? nil : $0 }) ?? "iPhone17,3"
+     static let targetTargetType = "D47"
+ 
+     /// The reordered `compatible` body, NUL-delimited, before slot padding.
+diff --git a/VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift b/VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
+--- a/VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
++++ b/VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
+@@ -99,7 +99,7 @@
+         print("[vphone] PV=3 hardware model: isSupported = true")
+ 
+         // --- Load or create machineIdentifier from manifest ---
+-        let machineIdentifier: VZMacMachineIdentifier
++        var machineIdentifier: VZMacMachineIdentifier
+         var manifest = try VPhoneVirtualMachineManifest.load(from: options.configURL)
+ 
+         if !manifest.machineIdentifier.isEmpty,
+@@ -121,6 +121,41 @@
+             print("[vphone] \(reason)")
+         }
+ 
++        // --- Optional ECID override (VPhoneCliAKD add-on) -----------------
++        // VPHONE_ECID, when set, forces the guest ECID (the second half of the
++        // store guid <chip-id>-<ECID>). The ECID lives inside the opaque
++        // VZMacMachineIdentifier blob, which has no public setter, so we decode
++        // the blob as a property list, rewrite the integer field currently
++        // holding the ECID, re-encode, and rebuild the identifier. We then
++        // re-read _ECID and ABORT if it does not match the requested value, so a
++        // format mismatch can never boot the VM with a wrong/unknown identity.
++        //
++        // WARNING: boot/SEP-critical. Set it from the VERY FIRST `vm create`
++        // (before restore personalises SEP against the ECID). Changing it on an
++        // already-restored VM breaks SEP boot.
++        if let ecidRaw = ProcessInfo.processInfo.environment["VPHONE_ECID"], !ecidRaw.isEmpty {
++            let hex = ecidRaw.hasPrefix("0x") || ecidRaw.hasPrefix("0X")
++            guard let targetECID = UInt64(hex ? String(ecidRaw.dropFirst(2)) : ecidRaw,
++                                          radix: hex ? 16 : 10)
++            else {
++                fatalError("[vphone] VPHONE_ECID=\(ecidRaw) is not a valid 0x-hex or decimal UInt64")
++            }
++            let currentECID: UInt64? = Dynamic(machineIdentifier)._ECID.asUInt64
++                ?? (Dynamic(machineIdentifier)._ECID.asObject as? NSNumber)?.uint64Value
++            if currentECID != targetECID {
++                guard let overridden = Self.rebuildMachineIdentifier(machineIdentifier,
++                                                                     settingECID: targetECID)
++                else {
++                    fatalError("[vphone] Could not craft a machineIdentifier with ECID 0x\(String(format: "%016llX", targetECID)): blob format unexpected - refusing to boot with a wrong ECID")
++                }
++                machineIdentifier = overridden
++                manifest = manifest.updating(machineIdentifier: overridden.dataRepresentation)
++                try manifest.write(to: options.configURL)
++                try VPhoneHostFilePermissions.makeAccessible(at: options.configURL)
++                print("[vphone] ECID overridden -> 0x\(String(format: "%016llX", targetECID)) (VPHONE_ECID) -> saved to config.plist")
++            }
++        }
++
+         // --- MAC: generated once, then kept, like the machine identifier ---
+         // A fixed MAC keeps the guest on one DHCP lease and is what a custom
+         // NAT network reserves its address for.
+@@ -414,6 +449,41 @@
+         }
+     }
+ 
++    /// Rebuild a `VZMacMachineIdentifier` with a forced ECID by rewriting the
++    /// ECID field inside its property-list `dataRepresentation`. Returns nil if
++    /// the blob is not a property list we understand, or if the rebuilt
++    /// identifier does not actually report the requested ECID.
++    private static func rebuildMachineIdentifier(_ original: VZMacMachineIdentifier,
++                                                 settingECID target: UInt64) -> VZMacMachineIdentifier?
++    {
++        let currentECID: UInt64? = Dynamic(original)._ECID.asUInt64
++            ?? (Dynamic(original)._ECID.asObject as? NSNumber)?.uint64Value
++        guard var plist = (try? PropertyListSerialization.propertyList(
++            from: original.dataRepresentation, options: [], format: nil)) as? [String: Any]
++        else { return nil }
++        // Locate the ECID field: prefer a key named like "ECID", else the
++        // integer field whose current value equals the reported ECID.
++        var ecidKey: String?
++        for (k, v) in plist where k.uppercased().contains("ECID") {
++            if v is NSNumber { ecidKey = k; break }
++        }
++        if ecidKey == nil, let currentECID {
++            for (k, v) in plist {
++                if let n = v as? NSNumber, n.uint64Value == currentECID { ecidKey = k; break }
++            }
++        }
++        guard let key = ecidKey else { return nil }
++        plist[key] = NSNumber(value: target)
++        guard let data = try? PropertyListSerialization.data(
++            fromPropertyList: plist, format: .binary, options: 0),
++            let rebuilt = VZMacMachineIdentifier(dataRepresentation: data)
++        else { return nil }
++        // Validate: the rebuilt identifier must actually report the target ECID.
++        let got: UInt64? = Dynamic(rebuilt)._ECID.asUInt64
++            ?? (Dynamic(rebuilt)._ECID.asObject as? NSNumber)?.uint64Value
++        return got == target ? rebuilt : nil
++    }
++
+     private static func resolveDeviceIdentity(machineIdentifier: VZMacMachineIdentifier)
+         -> DeviceIdentity?
+     {
