@@ -32,7 +32,7 @@ The identity we present:
 |---|---|---|
 | Serial number | `F2MX5BCNJWLM` | `VPHONE_DT_SERIAL` (device tree) — **safe** |
 | Product type / model | `iPhone10,5` | `VPHONE_DT_PRODUCT_TYPE` (device tree) — **safe** |
-| Chip id | `0x8015` | `VPHONE_DT_CHIP_ID` (device tree) — **experimental** |
+| Chip id | `0x8015` (reported) | fixed at `0xFE01` by the vresearch101 platform (host-side); the `0x8015` half is presented by the tweak (idSpoofMG), not configurable here |
 | ECID | `0x0015699930F9A02E` | `VPHONE_ECID` (machine identifier) — **experimental** |
 | Store guid | `00008015-0015699930F9A02E` | = `<chip-id>-<ECID>` |
 
@@ -48,7 +48,7 @@ Build-time patches to vphone-cli, all present in `/Volumes/Untitled/vphone-cli-m
 
 | Patch (`host/`) | Purpose |
 |---|---|
-| `vphone-cli-configurable-device-identity.patch` | serial / product-type / chip-id / ECID via env vars |
+| `vphone-cli-configurable-device-identity.patch` | serial / product-type / ECID via env vars |
 | `vphone-cli-update-txm.patch` | TXM force-admit (`txm-exp-precheck_admission`) |
 | `vphone-cli-systemhook-daemons.patch` | system-wide daemon injection of `SystemHook-vphone.dylib` |
 | `vphone-cli-tweak-daemons-inject.patch` | inject SystemHook into `akd` + `accountsd` at `cfw install` |
@@ -106,19 +106,23 @@ of §4:
 export VPHONE_LIBRARY_ROOT=/Volumes/vphone-lib/vphone-data/machines
 export VPHONE_DT_SERIAL=F2MX5BCNJWLM        # safe
 export VPHONE_DT_PRODUCT_TYPE=iPhone10,5    # safe
-export VPHONE_DT_CHIP_ID=0x8015             # EXPERIMENTAL (boot/SEP critical)
 export VPHONE_ECID=0x0015699930F9A02E       # EXPERIMENTAL (boot/SEP critical)
+# chip-id is NOT configurable here: it is fixed at 0xFE01 by the vresearch101 virtual
+# platform (host-side); the guid chip half 0x8015 is presented by the tweak (idSpoofMG).
 ```
 
 Where each is consumed: `VPHONE_ECID` at `vm new` (inside the `VZMacMachineIdentifier`
-blob); `VPHONE_DT_SERIAL` / `_CHIP_ID` at `fw patch` (device tree); `VPHONE_DT_PRODUCT_TYPE`
+blob); `VPHONE_DT_SERIAL` at `fw patch` (device tree); `VPHONE_DT_PRODUCT_TYPE`
 at `fw patch` **and** at `cfw install` (post-restore `model`).
 
-> ⚠️ **Experimental knobs.** `VPHONE_DT_CHIP_ID` and `VPHONE_ECID` feed SEP / APTicket
-> personalisation. They **must** be set from the very first `vm new`; changing them on
-> an already-restored VM breaks SEP boot. The patch rebuilds the machine identifier and
-> **aborts the boot if `_ECID` does not match** the requested value, so it never runs a
-> wrong identity. If restore or first boot panics, unset *only* these two and redo from
+> ⚠️ **Experimental knob — `VPHONE_ECID`.** (chip-id is not configurable — see §0: fixed
+> at 0xFE01 by the platform, 0x8015 presented by the tweak.)
+> - `VPHONE_ECID` feeds the machine identifier / SEP personalisation and **must** be set from
+>   the very first `vm new`; changing it on an already-restored VM breaks SEP boot. The patch
+>   rebuilds the identifier and **aborts the boot if `_ECID` does not match** the requested
+>   value, so it never runs a wrong identity.
+>
+> If `vm launch` panics or aborts with `VPHONE_ECID` set, unset it too and redo from
 > `vm new` keeping `SERIAL` + `PRODUCT_TYPE` (both safe): the guid is still presented to
 > Apple by the tweak's MobileGestalt hook, and attestation still comes from the phone via
 > the bridges — you only lose device-tree-level alignment.
@@ -282,7 +286,7 @@ and rebuild the guest component.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| restore/first boot panics with CHIP_ID+ECID set | SEP personalisation rejects the identity | unset `VPHONE_DT_CHIP_ID`+`VPHONE_ECID`, redo from `vm new` (§3 warning) |
+| restore/first boot panics/aborts with `VPHONE_ECID` set | SEP personalisation rejects the ECID (or `_ECID` mismatch abort) | unset `VPHONE_ECID`, redo from `vm new` (§3 warning) |
 | post-restore `model` still `iPhone17,3` | `sudo` stripped the env | use `sudo -E` on `cfw install` |
 | `mint`/sign-in → "Verification Failed", no `[akd]` lines | tweak not injected | QUICKSTART-TWEAK troubleshooting table |
 | `result=loaded` but no `anisette_remote.log` | dylib unsigned | `ldid -S` + redeploy (§6) |
