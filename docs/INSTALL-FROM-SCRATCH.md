@@ -127,9 +127,11 @@ at `fw patch` **and** at `cfw install` (post-restore `model`).
 
 ## 4. Create the VM from scratch  `[host]`
 
-`--no-template` is required: it runs the full native pipeline
-(prepare → patch → restore → CFW) and gives the machine unique keys (needed to sign
-in to Apple services).
+The staged flow below (`vm new` → `fw prepare` → `fw patch` → `restore` → `cfw install`)
+is inherently a full standalone restore with unique keys — exactly what multi-device Apple
+sign-in needs; no template is involved. `--no-template` is a flag of the one-shot
+`vm create` only; do **not** pass it to `fw prepare` (it errors
+`Unknown option '--no-template'`).
 
 ```bash
 "$cli" vm new labphone-id
@@ -137,7 +139,7 @@ in to Apple services).
        --allow txm-exp-precheck_admission \
        --allow system-akd-exp-systemhook \
        --allow system-accountsd-exp-systemhook
-"$cli" fw prepare labphone-id --no-template \
+"$cli" fw prepare labphone-id \
        --iphone-source  /Volumes/vphone-lib/vphone-data/ipsws/iPhone17_3_27.2_24B119_Restore-8fdab001a9d5.ipsw \
        --cloudos-source /Volumes/vphone-lib/vphone-data/ipsws/c0ecdb4b310cf5239ab2b248dd3098eec297dc5aa3bbe6ad-b80d96a0b616.ipsw
 "$cli" fw patch  labphone-id           # TXM log must show txm-exp-precheck_admission
