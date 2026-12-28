@@ -264,8 +264,26 @@ wiping accounts, the keychain or `Accounts3.sqlite` does **not** help — the bl
 component, not the data. (The App Store "Media & Purchases" AMS store-auth path is separate
 and is left allowed by `signinfix_allow_store_auth`.)
 
-**Runtime fix (no rebuild).** Neutralise `libsigninfix` in-memory on the live process,
-**before** tapping "Sign in":
+**Permanent fix (preferred) — the opt-in gate.** `host/vphone-cli-signinfix-allow-gate.patch`
+adds a gate to `libsigninfix.m`: when `VPHONE_ALLOW_SIGNIN` is in the environment, or a
+`.vphone-allow-signin` marker exists, `vpInstall()` skips the three sign-in-sheet
+suppressors (present, present-funnel and the recursing `viewWillAppear`) entirely, so the
+sheet presents and cannot recurse. The AMS store-auth chain is kept. Apply it, rebuild the
+guest components, and redeploy `/usr/lib/libsigninfix.dylib` (fresh VM: at `cfw install`;
+existing guest: `sudo -E "$cli" cfw update-environment <vm> -l "$VPHONE_LIBRARY_ROOT"`),
+then enable it on the guest:
+
+```bash
+# [guest] — either (both persist the choice; env re-armed at boot, marker survives reboot):
+launchctl setenv VPHONE_ALLOW_SIGNIN 1      # add to install_tweak_activate.sh to re-arm at boot
+touch /var/jb/.vphone-allow-signin          # marker file
+```
+
+Log confirms `VPSignInFix sign-in suppression disabled (VPHONE_ALLOW_SIGNIN / marker)`,
+then the sheet opens natively — no runtime script needed.
+
+**Runtime fallback (no rebuild).** If you have not rebuilt the guest components yet,
+neutralise `libsigninfix` in-memory on the live process, **before** tapping "Sign in":
 
 ```bash
 # [host] — relaunch the target app fresh first, then:
@@ -274,11 +292,9 @@ python3 deploy/signinfix_off.py --proc AppStore      # App Store "Media & Purcha
 ```
 
 It restores the swizzled IMPs (`presentViewController:`, the present funnel,
-`SignInOptionsViewController viewWillAppear:`) and sets the install flags so
-`vpImageAdded` does not re-swizzle when the sign-in framework loads. It is per-process
-and per-launch: re-run it on each fresh process. The AMS store-auth hook is left intact.
-For a permanent fix, gate the suppression behind an opt-out marker in `libsigninfix.m`
-and rebuild the guest component.
+`SignInOptionsViewController viewWillAppear:`) and sets the install flags so `vpImageAdded`
+does not re-swizzle. Per-process and per-launch: re-run on each fresh process. The AMS
+store-auth hook is left intact. Superseded by the permanent gate above.
 
 ---
 
