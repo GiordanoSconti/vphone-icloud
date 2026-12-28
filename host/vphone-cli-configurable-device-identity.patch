@@ -6,8 +6,8 @@
 #
 # Purpose : make the guest's reported device identity configurable at build/
 #           create time via environment variables, instead of the hardcoded
-#           "vphone-1337" (serial), "iPhone17,3" (product type/model), the
-#           0xFE01 chip half of the store guid, and the random ECID.
+#           "vphone-1337" (serial), "iPhone17,3" (product type/model), and the
+#           random ECID.
 #
 #           All defaults reproduce the stock vphone values, so with no variable
 #           set the output is identical to upstream.
@@ -16,7 +16,6 @@
 #   VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
 #       - base `serial-number`                 -> VPHONE_DT_SERIAL
 #       - identity product-type (compatible[1], fdr/sub-product-type) -> VPHONE_DT_PRODUCT_TYPE
-#       - NEW optional root `chip-id` patch     -> VPHONE_DT_CHIP_ID (experimental)
 #   VPhoneExecutable/VPhoneCommand/FirmwarePatcher/CustomFirmware/CustomFirmwarePostRestoreDeviceTree.swift
 #       - post-restore root `model`             -> VPHONE_DT_PRODUCT_TYPE
 #   VPhoneExecutable/VPhoneVirtualization/UI/VirtualMachine/VPhoneVirtualMachine.swift
@@ -25,33 +24,34 @@
 # Environment variables:
 #   VPHONE_DT_SERIAL        device-tree serial-number             (default vphone-1337)      [safe]
 #   VPHONE_DT_PRODUCT_TYPE  compatible[1], *-product-type, model  (default iPhone17,3)       [safe]
-#   VPHONE_DT_CHIP_ID       root chip-id, hex (0x..) or decimal   (default: 0xFE01 hardware) [EXPERIMENTAL]
 #   VPHONE_ECID             guest ECID, hex (0x..) or decimal     (default: random)          [EXPERIMENTAL]
 #
-# Store guid = <chip-id>-<ECID>. To present the host iPhone 8 Plus identity:
+# To present the host iPhone 8 Plus identity:
 #   export VPHONE_DT_SERIAL=F2MX5BCNJWLM
 #   export VPHONE_DT_PRODUCT_TYPE=iPhone10,5
-#   # experimental, may break boot - add only when testing the full guid:
-#   # export VPHONE_DT_CHIP_ID=0x8015
+#   # experimental, may break boot - add only when testing a custom ECID:
 #   # export VPHONE_ECID=0x0015699930F9A02E
-#   # -> guid becomes 00008015-0015699930F9A02E
 #
 # Notes / limits:
 #   - serial-number and product-type are userland identity surfaces (not in the
 #     restore-signed path), safe to change; the guest reports them via
 #     MobileGestalt, so they flow natively into Apple ID / store requests.
-#   - VPHONE_DT_CHIP_ID and VPHONE_ECID are boot/SEP-critical. BOTH must be set
-#     from the VERY FIRST `vm create` (before restore personalises SEP). The
-#     ECID lives inside the opaque VZMacMachineIdentifier blob (a bplist
-#     { "ECID": <int64> } in config.plist, no public setter); the patch decodes,
-#     rewrites and rebuilds it, then re-reads _ECID and ABORTS the boot if the
-#     result does not match the requested value (never boots a wrong identity).
-#     Changing either on an already-restored VM breaks SEP boot.
+#   - VPHONE_ECID is boot/SEP-critical. Set it from the VERY FIRST `vm create`
+#     (before restore personalises SEP against the ECID). The ECID lives inside
+#     the opaque VZMacMachineIdentifier blob (a bplist { "ECID": <int64> } in
+#     config.plist, no public setter); the patch decodes, rewrites and rebuilds
+#     it, then re-reads _ECID and ABORTS the boot if the result does not match
+#     the requested value (never boots a wrong identity). Changing it on an
+#     already-restored VM breaks SEP boot.
+#   - The store guid is <chip-id>-<ECID>. The chip half (ApChipID) is fixed by
+#     the vresearch101 virtual platform (0xFE01), produced host-side, and is NOT
+#     configurable by a guest/firmware patch; present the desired chip half via
+#     the userland tweak (idSpoofMG) instead.
 #
 diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
 --- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
 +++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTreePropertyPatches.swift
-@@ -9,6 +9,36 @@
+@@ -9,6 +9,24 @@
  import Foundation
  
  extension DeviceTreePatcher {
@@ -65,30 +65,18 @@ diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTre
 +    //
 +    //   VPHONE_DT_SERIAL        device-tree `serial-number`            (default: vphone-1337)
 +    //   VPHONE_DT_PRODUCT_TYPE  compatible[1] / *-product-type / model (default: iPhone17,3)
-+    //   VPHONE_DT_CHIP_ID       EXPERIMENTAL root `chip-id` override, hex (0x..) or
-+    //                           decimal                                (default: unset = leave as-is)
-+    //
-+    // WARNING: VPHONE_DT_CHIP_ID is boot/SEP-sensitive. The store guid is
-+    // <chip-id>-<ECID>; chip-id normally equals the hardware ApChipID (0xFE01 on
-+    // vresearch101). Overriding only the device-tree property may not propagate
-+    // everywhere and can break boot - leave it unset unless you are testing.
 +    private static func vpIdentityEnv(_ name: String) -> String? {
 +        guard let v = ProcessInfo.processInfo.environment[name], !v.isEmpty else { return nil }
 +        return v
 +    }
 +    static var configuredSerialNumber: String { vpIdentityEnv("VPHONE_DT_SERIAL") ?? "vphone-1337" }
 +    static var configuredProductType: String { vpIdentityEnv("VPHONE_DT_PRODUCT_TYPE") ?? "iPhone17,3" }
-+    static var configuredChipID: UInt32? {
-+        guard let s = vpIdentityEnv("VPHONE_DT_CHIP_ID") else { return nil }
-+        let hex = s.hasPrefix("0x") || s.hasPrefix("0X")
-+        return UInt32(hex ? String(s.dropFirst(2)) : s, radix: hex ? 16 : 10)
-+    }
 +    /// Bytes + NUL terminator, never below the stock 12-byte identity slot.
 +    private static func identitySlotLength(_ s: String) -> Int { max(12, s.utf8.count + 1) }
      /// Multi-string `compatible` blob used by patch #3 (root `compatible`).
      ///
      /// Original layout (48 bytes):
-@@ -31,12 +61,15 @@
+@@ -31,12 +49,15 @@
          var d = Data()
          d.append(contentsOf: Array("VPHONE600AP".utf8))
          d.append(0)
@@ -107,13 +95,7 @@ diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTre
          return d
      }()
  
-@@ -44,15 +77,16 @@
-     /// Matches the pre-experimental set (serial-number, home-button-type,
-     /// artwork-device-subtype, island-notch-location) inherited from
-     /// scripts/dtree.py PATCHES.
--    static let basePropertyPatches: [PropertyPatch] = [
-+    static var basePropertyPatches: [PropertyPatch] {
-+        var patches: [PropertyPatch] = [
+@@ -48,11 +69,11 @@
          PropertyPatch(
              nodePath: ["device-tree"],
              property: "serial-number",
@@ -128,31 +110,7 @@ diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTre
          ),
          PropertyPatch(
              nodePath: ["device-tree", "buttons"],
-@@ -81,7 +115,22 @@
-             patchID: "devicetree-cfw-island_notch_location",
-             description: "Set island notch location to 144",
-         ),
--    ]
-+        ]
-+        if let chip = configuredChipID {
-+            // EXPERIMENTAL: override the device-tree root `chip-id` - the chip
-+            // half of the store guid <chip-id>-<ECID>. Opt-in via VPHONE_DT_CHIP_ID.
-+            patches.append(PropertyPatch(
-+                nodePath: ["device-tree"],
-+                property: "chip-id",
-+                length: 4,
-+                flags: 0,
-+                value: .integer(UInt64(chip)),
-+                patchID: "devicetree-akd-chip_id",
-+                description: "EXPERIMENTAL: set chip-id to 0x\(String(chip, radix: 16))",
-+            ))
-+        }
-+        return patches
-+    }
- 
-     /// Experimental identity-rewrite property patches. Applied only when
-     /// `includeIdentityPatches` is true — currently set only by the `.exp`
-@@ -145,11 +194,11 @@
+@@ -145,11 +166,11 @@
          PropertyPatch(
              nodePath: ["device-tree", "product"],
              property: "fdr-product-type",
@@ -167,7 +125,7 @@ diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/DeviceTree/DeviceTre
          ),
  
          // #11 — device-tree/product/sub-product-type "iPhone99,11" -> "iPhone17,3".
-@@ -158,11 +207,11 @@
+@@ -158,11 +179,11 @@
          PropertyPatch(
              nodePath: ["device-tree", "product"],
              property: "sub-product-type",
