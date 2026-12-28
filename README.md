@@ -41,6 +41,14 @@ already have **both** of these, each **jailbroken** and each running **`frida-se
 Without either one, or without the jailbreak and `frida-server` on either one,
 nothing here works.
 
+> **Research build in use.** This research is carried out on cloudOS 26.4 (23E5207q)
+> and iOS 27.2 (24B119, `iPhone17,3`), from two IPSWs kept under
+> `/Volumes/vphone-lib/vphone-data/ipsws/`:
+> `iPhone17_3_27.2_24B119_Restore-8fdab001a9d5.ipsw` (the iOS restore image) and
+> `c0ecdb4b310cf5239ab2b248dd3098eec297dc5aa3bbe6ad-b80d96a0b616.ipsw` (the cloudOS
+> image). The SEP passcode patch and the device-identity pipeline are pinned to this
+> cloudOS build. No firmware is distributed in this repository.
+
 Also needed on the Mac:
 
 - AnisetteMiddleware (separate repo: iCloudKitExtractor) and .NET to run it
