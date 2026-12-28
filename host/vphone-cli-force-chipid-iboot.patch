@@ -1,0 +1,164 @@
+# !!! DO NOT USE — PROVEN NON-BOOTABLE (research artifact, 2026-12-28) !!!
+# Forcing /chosen/chip-id breaks cryptex1 ignition: the OS cryptex is personalized
+# for ApChipID 0xFE01, so dyld refuses to ignite it (ignite() returned 8), there is
+# no dyld shared cache, and launchd panics ("libSystem.B.dylib not loaded"). The
+# chip-id is load-bearing host-side and cannot be changed natively on vresearch101.
+# Present the chip half 0x8015 via the userland tweak (idSpoofMG) instead. Full
+# write-up: docs/CHIPID-NOTES.md. Kept only to document the negative result.
+#
+# vphone-cli-force-chipid-iboot.patch
+#
+# Project : vphone-cli (the virtualizer). Apply from the vphone-cli repo root:
+#               git apply -p1 vphone-cli-force-chipid-iboot.patch
+#           or  patch -p1 < vphone-cli-force-chipid-iboot.patch
+#
+# Purpose : EXPERIMENTAL. Force the guest's reported ApChipID (the chip half of
+#           the store guid <chip-id>-<ECID>) by patching what LLB writes into
+#           IODeviceTree:/chosen/chip-id. Opt-in via VPHONE_DT_CHIP_ID (16-bit,
+#           hex 0x.. or decimal); unset = stock (the platform's 0xFE01).
+#
+#           The device-tree root chip-id property is 0 and is not the reported
+#           source; LLB fills /chosen at boot from the virtual SoC. This patch
+#           rewrites the value LLB stores (mov xN,x0 -> movz wN,#value) in the
+#           /chosen chip-id writer, found by disassembly (no hardcoded offsets).
+#           Image4 verification is bypassed on this research platform, so no
+#           re-signing is needed.
+#
+# WARNING: boot-sensitive. The SEP keeps its own host-emulated ApChipID (0xFE01)
+#          and its personalisation is unchanged; a chip-id the SEP does not share
+#          can break the AP<->SEP pairing at boot. Test on a THROWAWAY CLONE,
+#          never the working VM. Set it from the first vm create.
+#
+# Files:
+#   .../IBoot/BasePatches/IBootPatchChipID.swift   (new) patchChipID + matching
+#   .../IBoot/IBootPatcher.swift                   call patchChipID in .llb mode
+#
+diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/IBootPatcher.swift b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/IBootPatcher.swift
+--- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/IBootPatcher.swift
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/IBootPatcher.swift
+@@ -91,6 +91,9 @@
+             if let displayScale {
+                 patchDisplayScale(displayScale)
+             }
++            if let chipID = Self.configuredChipID {
++                patchChipID(chipID)
++            }
+         }
+ 
+         return patches
+diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/BasePatches/IBootPatchChipID.swift b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/BasePatches/IBootPatchChipID.swift
+new file mode 100644
+--- /dev/null
++++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/IBoot/BasePatches/IBootPatchChipID.swift
+@@ -0,0 +1,111 @@
++// IBootPatchChipID.swift — LLB `/chosen/chip-id` override (VPhoneCliAKD add-on).
++//
++// Part of IBootPatcher; see IBootPatcher.swift for the patch schedule by mode.
++//
++// The guest's ApChipID is produced by the vresearch101 virtual platform (0xFE01)
++// and LLB copies it into `IODeviceTree:/chosen/chip-id`, which is where
++// libMobileGestalt reads the chip half of the store guid <chip-id>-<ECID>. The
++// device-tree template's root `chip-id` property is 0 and is NOT the reported
++// source, so it cannot be patched statically; LLB fills /chosen at boot from the
++// chip. This patch, opt-in via VPHONE_DT_CHIP_ID, forces the value LLB writes
++// into /chosen/chip-id to a constant, so the guest reports chip-id=<value>
++// natively (e.g. 0x8015 for an iPhone 8 Plus guid). The chip half only; the ECID
++// half is VPHONE_ECID. Image4 verification is bypassed on this research platform,
++// so no re-signing is needed.
++//
++// WARNING: EXPERIMENTAL / boot-sensitive. The SEP keeps its own ApChipID
++// (0xFE01, host-emulated) and SEP personalisation is unchanged; a chip-id the
++// SEP does not share can break the AP<->SEP pairing at boot. Test on a throwaway
++// clone, never the working VM.
++//
++// LLB fills the property as:
++//     adrp x8, "chip-id"@PAGE ; add x8, x8, "chip-id"@PAGEOFF   ; name
++//     ...                                                        ; find in /chosen
++//     bl   <get_chip_id>                                         ; value -> x0
++//     mov  xN, x0
++//     ...                                                        ; bounds check
++//     str  wN, [xK]                                              ; property value
++// The patch replaces `mov xN, x0` with `movz wN, #<value>`, so the stored value
++// is the constant and the getter result is ignored.
++
++import Foundation
++import VPhonePatchKit
++
++extension IBootPatcher {
++    // MARK: - chip-id (LLB)
++
++    static let chipIDProperty = "chip-id"
++
++    /// The `/chosen/chip-id` LLB writes, from VPHONE_DT_CHIP_ID (hex 0x.. or
++    /// decimal, 16-bit). Unset leaves LLB's own value (the real ApChipID).
++    static var configuredChipID: UInt16? {
++        guard let s = ProcessInfo.processInfo.environment["VPHONE_DT_CHIP_ID"],
++              !s.isEmpty else { return nil }
++        let hex = s.hasPrefix("0x") || s.hasPrefix("0X")
++        guard let v = UInt32(hex ? String(s.dropFirst(2)) : s, radix: hex ? 16 : 10),
++              v <= 0xFFFF else { return nil }
++        return UInt16(v)
++    }
++
++    func patchChipID(_ value: UInt16) {
++        let id = "\(component)-akd-chip_id"
++        for nameOffset in findCStrings(Self.chipIDProperty) {
++            for xref in findADRPAddReferences(to: nameOffset) {
++                var offset = xref + 8
++                let limit = min(xref + 8 + 48 * 4, buffer.original.count - 4)
++                while offset <= limit {
++                    defer { offset += 4 }
++                    guard let mov = disasm.disassembleOne(in: buffer.original, at: offset),
++                          let reg = movFromX0Register(mov),
++                          let number = generalRegisterNumberX(reg),
++                          storedAsWordNearby(number, from: offset + 4),
++                          let replacement = ARM64Encoder.encodeMovzW(rd: UInt32(number), imm16: value)
++                    else { continue }
++                    emit(
++                        offset,
++                        replacement,
++                        id: id,
++                        description: "chip-id: 0x\(String(value, radix: 16)) instead of the platform's",
++                    )
++                    return
++                }
++            }
++        }
++        if verbose { print("  [-] chip-id: value capture not found") }
++    }
++
++    // MARK: - Matching
++
++    /// `mov xN, x0`; returns xN.
++    private func movFromX0Register(_ instruction: ARM64Instruction) -> ARM64Register? {
++        guard instruction.mnemonic == "mov",
++              let operands = instruction.detail?.operands,
++              operands.count == 2,
++              operands[0].type == .register,
++              operands[1].type == .register, operands[1].reg == ARM64Register.x(0)
++        else { return nil }
++        return operands[0].reg
++    }
++
++    /// A `str wN, [xK]` within a few instructions of `start`.
++    private func storedAsWordNearby(_ number: Int, from start: Int) -> Bool {
++        var offset = start
++        let limit = min(start + 12 * 4, buffer.original.count - 4)
++        while offset <= limit {
++            defer { offset += 4 }
++            guard let store = disasm.disassembleOne(in: buffer.original, at: offset),
++                  store.mnemonic == "str",
++                  let operands = store.detail?.operands,
++                  operands.count == 2,
++                  operands[0].type == .register, operands[0].reg == ARM64Register.w(number),
++                  operands[1].type == .memory
++            else { continue }
++            return true
++        }
++        return false
++    }
++
++    private func generalRegisterNumberX(_ register: ARM64Register) -> Int? {
++        (0 ... 30).first { ARM64Register.x($0) == register }
++    }
++}

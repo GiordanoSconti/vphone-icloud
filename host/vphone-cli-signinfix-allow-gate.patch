@@ -1,0 +1,100 @@
+# vphone-cli-signinfix-allow-gate.patch
+#
+# Project : vphone-cli guest components. Apply from the vphone-cli repo root:
+#               git apply -p1 vphone-cli-signinfix-allow-gate.patch
+#           or  patch -p1 < vphone-cli-signinfix-allow-gate.patch
+#
+# Purpose : let a guest present the Apple-ID / iCloud sign-in sheet.
+#
+#           libsigninfix (SignInFix) suppresses the sign-in sheet on an
+#           account-less research guest; on iOS 27.2 its SignInOptionsViewController
+#           viewWillAppear: swizzle also recurses (OBWelcomeController <->
+#           OBTableWelcomeController) and crashes Preferences (blank sheet then
+#           closes). A guest that must sign in (e.g. to download from the App
+#           Store) needs the sheet, which previously required the runtime
+#           deploy/signinfix_off.py neutraliser on every process.
+#
+#           This adds an opt-in gate: when VPHONE_ALLOW_SIGNIN is set in the
+#           environment, or a .vphone-allow-signin marker file exists (checked at
+#           $VPHONE_JB_ROOT, /var/jb, /private/var/mobile), vpInstall() skips the
+#           three sign-in-sheet suppressors (present, present-funnel and the
+#           recursing viewWillAppear) entirely, so the sheet presents and cannot
+#           recurse. The AMS store-auth chain and the GameCenter no-ops are kept.
+#           Default (no env, no marker) is unchanged. Version 8 -> 9.
+#
+#           Enable persistently on the guest with either:
+#               launchctl setenv VPHONE_ALLOW_SIGNIN 1     (re-arm at boot)
+#               touch /var/jb/.vphone-allow-signin          (survives reboot)
+#           then rebuild VPhoneGuestComponents and redeploy /usr/lib/libsigninfix.dylib.
+#
+diff --git a/VPhoneGuestComponents/SignInFix/libsigninfix.m b/VPhoneGuestComponents/SignInFix/libsigninfix.m
+--- a/VPhoneGuestComponents/SignInFix/libsigninfix.m
++++ b/VPhoneGuestComponents/SignInFix/libsigninfix.m
+@@ -34,6 +34,8 @@
+ #import <dlfcn.h>
+ #import <os/log.h>
+ #include <mach-o/dyld.h>
++#include <stdlib.h>
++#include <unistd.h>
+ 
+ static void vpLog(NSString *message) {
+     os_log(OS_LOG_DEFAULT, "VPSignInFix %{public}s", message.UTF8String ?: "(nil)");
+@@ -229,14 +231,45 @@
+     vpLog([NSString stringWithFormat:@"installed(own) -[%s %s]", className, selName]);
+ }
+ 
++// Opt-in escape hatch (VPhoneCliAKD add-on): when VPHONE_ALLOW_SIGNIN is set,
++// or a .vphone-allow-signin marker exists, the Apple-ID / iCloud sign-in sheet
++// is NOT suppressed and the recursing viewWillAppear swizzle is not installed,
++// so a guest that needs to sign in (e.g. to download from the App Store) can.
++// Default (no env, no marker) keeps the original suppression behaviour.
++static BOOL vpSigninAllowed(void) {
++    if (getenv("VPHONE_ALLOW_SIGNIN")) return YES;
++    const char *jb = getenv("VPHONE_JB_ROOT");
++    char path[1200];
++    if (jb && *jb) {
++        snprintf(path, sizeof path, "%s/.vphone-allow-signin", jb);
++        if (access(path, F_OK) == 0) return YES;
++    }
++    static const char *const markers[] = {
++        "/var/jb/.vphone-allow-signin",
++        "/private/var/mobile/.vphone-allow-signin",
++        NULL,
++    };
++    for (int i = 0; markers[i]; i++)
++        if (access(markers[i], F_OK) == 0) return YES;
++    return NO;
++}
++
+ static void vpInstall(void) {
+-    vpSwizzle("UIViewController", "presentViewController:animated:completion:",
+-              (IMP)vp_present, &gPresent, (IMP *)&gPresentOrig);
+-    vpSwizzle("UIViewController",
+-              "_presentViewController:modalSourceViewController:presentationController:animationController:interactionController:handoffData:completion:",
+-              (IMP)vp_presentFunnel, &gPresentFunnel, (IMP *)&gPresentFunnelOrig);
+-    vpSwizzleOwn("AppleIDSetupUI.SignInOptionsViewController", "viewWillAppear:",
+-                 (IMP)vp_signinWillAppear, (IMP *)&gSignInWillAppearOrig, &gSignInWillAppear);
++    if (!vpSigninAllowed()) {
++        vpSwizzle("UIViewController", "presentViewController:animated:completion:",
++                  (IMP)vp_present, &gPresent, (IMP *)&gPresentOrig);
++        vpSwizzle("UIViewController",
++                  "_presentViewController:modalSourceViewController:presentationController:animationController:interactionController:handoffData:completion:",
++                  (IMP)vp_presentFunnel, &gPresentFunnel, (IMP *)&gPresentFunnelOrig);
++        vpSwizzleOwn("AppleIDSetupUI.SignInOptionsViewController", "viewWillAppear:",
++                     (IMP)vp_signinWillAppear, (IMP *)&gSignInWillAppearOrig, &gSignInWillAppear);
++    } else {
++        // Allow the sheet: skip the suppressors (and the recursing viewWillAppear
++        // swizzle). Mark them installed so vpImageAdded does not keep retrying.
++        if (!gPresent || !gPresentFunnel || !gSignInWillAppear)
++            vpLog(@"sign-in suppression disabled (VPHONE_ALLOW_SIGNIN / marker)");
++        gPresent = gPresentFunnel = gSignInWillAppear = 1;
++    }
+     vpSwizzleClassMethod("AMSAuthenticationViewServiceLauncher",
+                          "launchWithClientInfo:action:xpcEndpoint:",
+                          (IMP)vp_amsLaunchNoop, &gAMSLaunch, (IMP *)&gAMSLaunchOrig);
+@@ -260,4 +293,4 @@
+     _dyld_register_func_for_add_image(vpImageAdded);
+ }
+ 
+-int vphone_signinfix_version(void) { return 8; }
++int vphone_signinfix_version(void) { return 9; }
