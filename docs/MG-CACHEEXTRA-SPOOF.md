@@ -42,8 +42,10 @@ obf(key) = base64( md5( "MGCopyAnswer" + key ) ).rstrip("=")
 ### Proprietà chiave
 - **Precoce / injection-independent**: `CacheExtra` è letta al primo
   `MGCopyAnswer`, quindi `amsaccountsd` cacha già il guid giusto.
-- **Persistente ai reboot**: `MobileGestaltHelper` rigenera `CacheData` ma
-  **preserva `CacheExtra`** (è la sezione "extra" apposta per sopravvivere).
+- **Persistenza ai reboot**: su questa piattaforma `MobileGestaltHelper`
+  **rigenera il cache e scarta la `CacheExtra`** al boot. Per renderla permanente
+  si blocca il plist come immutabile (`chflags uchg`) dopo la scrittura — vedi la
+  sezione "Persistenza ai reboot". (Verificato: con `uchg` l'override sopravvive al reboot.)
 - **Sicura per il boot**: è userland, letta DOPO la cryptex ignition (che usa la
   lettura device-tree di dyld, non MG). A differenza del patch LLB, non rompe nulla.
 - **Nessun patch binario**: nessuna modifica alla dyld shared cache.
@@ -68,6 +70,52 @@ Lo script scrive su tutti quelli esistenti.
 | `ChipID`         | `0x8015`                   | `566JrJVMlDfnslGpwUzNlQ` | int |
 | `HWModelStr`     | `D211AP` *(conferma)*      | `/YYygAofPDbhrwToVsXdeA` | str |
 | `ModelNumber`    | *(da confermare)*          | `D0cJ8r7U5zve6uA6QbOiLA` | str |
+| `DeviceName` | *(opz.)* `iPhone di Giordano` | `rkqlwPcRHwixY4gapPjanw` | str |
+| `UserAssignedDeviceName` | *(opz.)* idem | `ghpAuGJlPoauWijdtPi7sQ` | str |
+
+## Nome dispositivo (`vphone-1337`)
+
+Il nome della guest (`vphone-<id>`, es. `vphone-1337`) **non** sta nella CacheExtra: è
+l'hostname/nome dispositivo assegnato da vphone-cli alla creazione della VM, letto da
+iOS via `DeviceName` / `UserAssignedDeviceName` (calcolati live). Non incide su
+`auth/v1/native` (che usa il guid), ma se vuoi allinearlo lo sovrascrivi con lo stesso
+override CacheExtra:
+
+```bash
+./deploy/mg_spoof_apply.sh --full \
+  --set DeviceName="iPhone di Giordano" --set UserAssignedDeviceName="iPhone di Giordano"
+```
+
+Questo cambia solo ciò che riportano i consumatori MG. L'hostname reale della guest
+(scutil / preferences) resta `vphone-1337` finché non lo rinomini sul dispositivo.
+
+## Persistenza ai reboot (immutable / chflags uchg)
+
+Al boot `MobileGestaltHelper` rigenera il cache e **scarta** la `CacheExtra`, quindi
+l'override da solo non sopravvive. La guest non ha `python3`/`plutil` per riapplicarlo
+on-device, ma ha `chflags`: scriviamo l'override (dal Mac) e poi **blocchiamo il plist
+immutabile** così l'helper non può rigenerarlo.
+
+`deploy/mg_spoof_apply.sh` lo fa di default (`--lock`): sblocca il file prima di
+riscriverlo, applica l'override, riavvia `amsaccountsd`, poi `chflags uchg`. Con
+`--no-lock` lascia il file mutabile.
+
+```bash
+./deploy/mg_spoof_apply.sh --full          # applica + lock (persistente ai reboot)
+# riapplicare in futuro: lo script sblocca da solo prima di riscrivere
+# verifica dopo un reboot (deve stampare serial + guid):
+gc "tr -cd '[:print:]\n' < <plist> | grep -o -E 'F2MX5BCNJWLM|00008015-0015699930F9A02E' | sort -u"
+# undo manuale: chflags nouchg <plist>
+```
+
+Verificato: con `uchg` la `CacheExtra` è ancora presente dopo il reboot. Se mai `uchg`
+venisse rimosso (helper da root), si sale a `schg` (più ostico da togliere).
+
+### Limite noto: serial/modello in Impostazioni → Info
+Sono letti da **lockdownd dal registro IOKit**, non da MobileGestalt (verificato: con
+l'override MG persistente, Info mostra ancora i valori della VM). Non incide su
+`auth/v1/native` (il guid viene da MG). Allinearlo richiede un **hook su lockdownd/IOKit
+via tweak**, non un edit di cache — task separato.
 
 ## Uso — `deploy/mg_cacheextra_spoof.py` (solo stdlib)
 
