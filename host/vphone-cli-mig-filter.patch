@@ -1,17 +1,24 @@
+# vphone-cli-mig-filter.patch  (3.5.1)
+#
+# Opt-in (VPHONE_MIG_FILTER_OFF=1): neutralise the sandbox per-task MIG
+# kobject filter mask. Rebased onto vphone-cli 3.5.1; apply AFTER
+# vphone-cli-exc-guard-ios27.patch (same file). Research VM only.
+#
+diff --git a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
 --- a/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
 +++ b/VPhoneExecutable/VPhoneCommand/FirmwarePatcher/Kernel/BasePatches/Security/KernelPatchExcGuard.swift
-@@ -33,6 +33,11 @@
+@@ -32,6 +32,11 @@
+     @discardableResult
      func patchExcGuardBehavior() -> Bool {
          log("\n[26] exc_guard: disable thread_guard_violation")
- 
++
 +        // Local addition (not upstream), opt-in: see patchMachKobjFilter().
 +        if ProcessInfo.processInfo.environment["VPHONE_MIG_FILTER_OFF"] == "1" {
 +            patchMachKobjFilter()
 +        }
-+
+ 
          // Step 1: locate the anchor string.
          guard let strOff = buffer.findString("com.apple.security.only-one-exception-port") else {
-             log("  [-] anchor string not found")
 @@ -220,6 +225,73 @@
          return true
      }

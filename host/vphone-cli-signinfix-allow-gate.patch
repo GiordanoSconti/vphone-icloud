@@ -1,31 +1,15 @@
-# vphone-cli-signinfix-allow-gate.patch
+# vphone-cli-signinfix-allow-gate.patch  (3.5.1)
 #
-# Project : vphone-cli guest components. Apply from the vphone-cli repo root:
-#               git apply -p1 vphone-cli-signinfix-allow-gate.patch
-#           or  patch -p1 < vphone-cli-signinfix-allow-gate.patch
+# Apply from the vphone-cli repo root:
+#     git apply -p1 vphone-cli-signinfix-allow-gate.patch
+#   or  patch -p1 < vphone-cli-signinfix-allow-gate.patch
 #
-# Purpose : let a guest present the Apple-ID / iCloud sign-in sheet.
-#
-#           libsigninfix (SignInFix) suppresses the sign-in sheet on an
-#           account-less research guest; on iOS 27.2 its SignInOptionsViewController
-#           viewWillAppear: swizzle also recurses (OBWelcomeController <->
-#           OBTableWelcomeController) and crashes Preferences (blank sheet then
-#           closes). A guest that must sign in (e.g. to download from the App
-#           Store) needs the sheet, which previously required the runtime
-#           deploy/signinfix_off.py neutraliser on every process.
-#
-#           This adds an opt-in gate: when VPHONE_ALLOW_SIGNIN is set in the
-#           environment, or a .vphone-allow-signin marker file exists (checked at
-#           $VPHONE_JB_ROOT, /var/jb, /private/var/mobile), vpInstall() skips the
-#           three sign-in-sheet suppressors (present, present-funnel and the
-#           recursing viewWillAppear) entirely, so the sheet presents and cannot
-#           recurse. The AMS store-auth chain and the GameCenter no-ops are kept.
-#           Default (no env, no marker) is unchanged. Version 8 -> 9.
-#
-#           Enable persistently on the guest with either:
-#               launchctl setenv VPHONE_ALLOW_SIGNIN 1     (re-arm at boot)
-#               touch /var/jb/.vphone-allow-signin          (survives reboot)
-#           then rebuild VPhoneGuestComponents and redeploy /usr/lib/libsigninfix.dylib.
+# Opt-in gate for the Apple-ID / iCloud sign-in sheet. When VPHONE_ALLOW_SIGNIN
+# is set, or a .vphone-allow-signin marker exists (checked at $VPHONE_JB_ROOT,
+# /var/jb, /private/var/mobile), vpInstall() skips the three sign-in-sheet
+# suppressors (present, present-funnel and the recursing viewWillAppear) so the
+# sheet presents and cannot recurse. AMS store-auth and GameCenter no-ops kept.
+# Rebased onto vphone-cli 3.5.1. Version 8 -> 9.
 #
 diff --git a/VPhoneGuestComponents/SignInFix/libsigninfix.m b/VPhoneGuestComponents/SignInFix/libsigninfix.m
 --- a/VPhoneGuestComponents/SignInFix/libsigninfix.m
@@ -39,7 +23,7 @@ diff --git a/VPhoneGuestComponents/SignInFix/libsigninfix.m b/VPhoneGuestCompone
  
  static void vpLog(NSString *message) {
      os_log(OS_LOG_DEFAULT, "VPSignInFix %{public}s", message.UTF8String ?: "(nil)");
-@@ -229,14 +231,45 @@
+@@ -220,14 +222,45 @@
      vpLog([NSString stringWithFormat:@"installed(own) -[%s %s]", className, selName]);
  }
  
@@ -91,8 +75,8 @@ diff --git a/VPhoneGuestComponents/SignInFix/libsigninfix.m b/VPhoneGuestCompone
 +    }
      vpSwizzleClassMethod("AMSAuthenticationViewServiceLauncher",
                           "launchWithClientInfo:action:xpcEndpoint:",
-                          (IMP)vp_amsLaunchNoop, &gAMSLaunch, (IMP *)&gAMSLaunchOrig);
-@@ -260,4 +293,4 @@
+                          (IMP)vp_amsLaunchNoop, &gAMSLaunch);
+@@ -251,4 +284,4 @@
      _dyld_register_func_for_add_image(vpImageAdded);
  }
  
