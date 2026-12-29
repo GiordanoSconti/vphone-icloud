@@ -6,7 +6,7 @@ End-to-end runbook to build a fresh vphone-cli guest (cloudOS 26.4 / iOS 27.2,
 can sign in to an Apple Account and download a free App Store app.
 
 This consolidates `QUICKSTART-TWEAK.md` (tweak bring-up), `PASSCODE.md` (SEP) and
-the configurable-identity work into one ordered procedure for a VM created *from
+the MobileGestalt identity spoof (`MG-CACHEEXTRA-SPOOF.md`) into one ordered procedure for a VM created *from
 nothing*. Where this file is terse, the linked docs carry the "why".
 
 Legend: `[host]` = the Mac, `[guest]` = the VM over SSH
@@ -26,19 +26,24 @@ Legend: `[host]` = the Mac, `[guest]` = the VM over SSH
   (it supplies the real SEP/FairPlay/anisette/BAA over the bridges).
 - Host tools: Xcode, `sshpass`, `ldid` (`brew install ldid`), `nc`.
 
-The identity we present:
+The identity we present (all in **userland** via the MobileGestalt `CacheExtra`
+override — see `MG-CACHEEXTRA-SPOOF.md`):
 
-| Surface | Value | How it is set |
-|---|---|---|
-| Serial number | `F2MX5BCNJWLM` | `VPHONE_DT_SERIAL` (device tree) — **safe** |
-| Product type / model | `iPhone10,5` | `VPHONE_DT_PRODUCT_TYPE` (device tree) — **safe** |
-| Chip id | `0x8015` (reported) | fixed at `0xFE01` by the vresearch101 platform (host-side); the `0x8015` half is presented by the tweak (idSpoofMG), not configurable here |
-| ECID | `0x0015699930F9A02E` | `VPHONE_ECID` (machine identifier) — **experimental** |
-| Store guid | `00008015-0015699930F9A02E` | = `<chip-id>-<ECID>` |
+| Surface | Value |
+|---|---|
+| Serial number | `F2MX5BCNJWLM` |
+| Product type / model | `iPhone10,5` |
+| ECID | `0x0015699930F9A02E` |
+| Chip id | `0x8015` (reported) |
+| Store guid | `00008015-0015699930F9A02E` (= `<chip-id>-<ECID>`) |
 
-The guid is also forced at the MobileGestalt layer by the `AnisetteRemote` tweak
-(`idSpoofMG`), so it reaches Apple even if the two experimental device-tree knobs
-are left out — see the warning in §3.
+These are injected into `com.apple.MobileGestalt.plist` (`CacheExtra`) and read by
+userland from the first `MGCopyAnswer` — including `amsaccountsd` when it builds
+`auth/v1/native`, which is what gates `buyProduct`. **The VM itself is built stock:**
+changing serial/product/ECID at *restore* triggers a cryptex-ignition panic, and
+chip-id is fixed at `0xFE01` by the vresearch101 platform (host-side). Keeping the
+low-level identity at the platform defaults lets cryptex ignition and SEP boot
+succeed; the real identity is presented afterwards in userland (§3).
 
 ---
 
@@ -48,7 +53,6 @@ Build-time patches to vphone-cli, all present in `/Volumes/Untitled/vphone-cli-m
 
 | Patch (`host/`) | Purpose |
 |---|---|
-| `vphone-cli-configurable-device-identity.patch` | serial / product-type / ECID via env vars |
 | `vphone-cli-update-txm.patch` | TXM force-admit (`txm-exp-precheck_admission`) |
 | `vphone-cli-systemhook-daemons.patch` | system-wide daemon injection of `SystemHook-vphone.dylib` |
 | `vphone-cli-tweak-daemons-inject.patch` | inject SystemHook into `akd` + `accountsd` at `cfw install` |
@@ -97,35 +101,29 @@ old grant no longer matches.
 
 ---
 
-## 3. Identity environment variables  `[host]`
+## 3. Identity — userland MobileGestalt spoof  `[host]` / `[guest]`
 
-Export these in the **same shell**, **before** `vm new`, and keep them for the whole
-of §4:
+The VM is built **stock** (no restore-level identity knobs). The only export needed
+for §4 is the library root:
 
 ```bash
 export VPHONE_LIBRARY_ROOT=/Volumes/vphone-lib/vphone-data/machines
-export VPHONE_DT_SERIAL=F2MX5BCNJWLM        # safe
-export VPHONE_DT_PRODUCT_TYPE=iPhone10,5    # safe
-export VPHONE_ECID=0x0015699930F9A02E       # EXPERIMENTAL (boot/SEP critical)
-# chip-id is NOT configurable here: it is fixed at 0xFE01 by the vresearch101 virtual
-# platform (host-side); the guid chip half 0x8015 is presented by the tweak (idSpoofMG).
 ```
 
-Where each is consumed: `VPHONE_ECID` at `vm new` (inside the `VZMacMachineIdentifier`
-blob); `VPHONE_DT_SERIAL` at `fw patch` (device tree); `VPHONE_DT_PRODUCT_TYPE`
-at `fw patch` **and** at `cfw install` (post-restore `model`).
+The iPhone 8 Plus identity is applied **after** the guest is up with the tweak in
+place (§5–6), by writing the MobileGestalt `CacheExtra` overrides. It is active from
+the first `MGCopyAnswer` (so `amsaccountsd` builds `auth/v1/native` with the right
+guid) and persists across reboots:
 
-> ⚠️ **Experimental knob — `VPHONE_ECID`.** (chip-id is not configurable — see §0: fixed
-> at 0xFE01 by the platform, 0x8015 presented by the tweak.)
-> - `VPHONE_ECID` feeds the machine identifier / SEP personalisation and **must** be set from
->   the very first `vm new`; changing it on an already-restored VM breaks SEP boot. The patch
->   rebuilds the identifier and **aborts the boot if `_ECID` does not match** the requested
->   value, so it never runs a wrong identity.
->
-> If `vm launch` panics or aborts with `VPHONE_ECID` set, unset it too and redo from
-> `vm new` keeping `SERIAL` + `PRODUCT_TYPE` (both safe): the guid is still presented to
-> Apple by the tweak's MobileGestalt hook, and attestation still comes from the phone via
-> the bridges — you only lose device-tree-level alignment.
+```bash
+# [host] — pulls/edits/pushes the three MG caches, then restarts amsaccountsd
+./deploy/mg_spoof_apply.sh --full
+# or, if the guest has python3:
+#   scp deploy/mg_cacheextra_spoof.py root@<guest-ip>:/tmp/
+#   ssh root@<guest-ip> "python3 /tmp/mg_cacheextra_spoof.py --full --apply && killall -9 amsaccountsd"
+```
+
+Mechanism, verified key table, deploy variants and verification: `MG-CACHEEXTRA-SPOOF.md`.
 
 ---
 
@@ -150,13 +148,11 @@ sign-in needs; no template is involved. `--no-template` is a flag of the one-sho
 "$cli" vm launch labphone-id --dfu &
 "$cli" restore   labphone-id           # needs network for the ticket
 "$cli" vm stop   labphone-id
-sudo -E "$cli" cfw install labphone-id -l "$VPHONE_LIBRARY_ROOT"
+sudo "$cli" cfw install labphone-id -l "$VPHONE_LIBRARY_ROOT"
 "$cli" vm launch labphone-id
 "$cli" fw patches labphone-id          # expect: precheck_admission, system-akd/accountsd-exp-systemhook
 ```
 
-- `sudo -E` on `cfw install` is **mandatory**: plain `sudo` strips the environment and
-  the post-restore `model` rewrite would not see `VPHONE_DT_PRODUCT_TYPE`.
 - The guest starts at Setup Assistant (no bootstrap, no Apple Account, no passcode).
 - A fresh VM gets its **own NAT IP**. Find it on the host:
   `cat /var/db/dhcpd_leases` and match the VM's MAC. Use that IP as `<guest-ip>` below.
@@ -302,8 +298,7 @@ store-auth hook is left intact. Superseded by the permanent gate above.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| restore/first boot panics/aborts with `VPHONE_ECID` set | SEP personalisation rejects the ECID (or `_ECID` mismatch abort) | unset `VPHONE_ECID`, redo from `vm new` (§3 warning) |
-| post-restore `model` still `iPhone17,3` | `sudo` stripped the env | use `sudo -E` on `cfw install` |
+| `auth/v1/native` still shows guid `0000FE01-…` | MG `CacheExtra` not applied, or `amsaccountsd` not restarted | re-run `./deploy/mg_spoof_apply.sh --full` (§3) |
 | `mint`/sign-in → "Verification Failed", no `[akd]` lines | tweak not injected | QUICKSTART-TWEAK troubleshooting table |
 | `result=loaded` but no `anisette_remote.log` | dylib unsigned | `ldid -S` + redeploy (§6) |
 | akd crash-loops, CODESIGNING/Invalid Page | TXM force-admit missing | `fw set-patches ... txm-exp-precheck_admission` / `cfw update-txm` |

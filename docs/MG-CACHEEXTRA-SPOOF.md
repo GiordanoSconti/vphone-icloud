@@ -9,7 +9,7 @@
 ## Perché serve / cosa risolve
 
 Il chip-id della guest è `0xFE01` (identità fissa del SoC virtuale vresearch101,
-imposta dall'host Virtualization.framework; vedi `CHIPID-NOTES.md`). Non è
+imposta dall'host Virtualization.framework). Non è
 cambiabile nativamente: il patch LLB `/chosen/chip-id` rompe la cryptex ignition
 in dyld (risultato negativo documentato). Di conseguenza `libMobileGestalt`
 costruisce `UniqueDeviceID` = `sprintf("%08llX-%016llX", chip-id, ECID)` =
