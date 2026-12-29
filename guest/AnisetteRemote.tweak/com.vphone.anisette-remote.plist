@@ -42,6 +42,14 @@
 	     (appstored/itunesstored); observe-only. Default false. -->
 	<key>logBuyProduct</key>
 	<false/>
+	<!-- authDialog: present the kind=authorization password sheet. appstored
+	     receives the dialog from buyProduct but is UI-less and cannot show it
+	     (AMS error 10 in-process / 5 remote); it relays the dialog to the bridge
+	     (/v1/authdialog/pending) and the App Store UI app (com.apple.AppStore)
+	     polls /v1/authdialog/current and presents a native password prompt.
+	     Opt-in; the tunnel script sets it true alongside MESCAL=on. Default false. -->
+	<key>authDialog</key>
+	<false/>
 	<!-- Force-disable AKDevice strong device identity / SEP BAA on the guest.
 	     Mint identity is iPhone10,5; guest hardware model is iPhone17,3. -->
 	<key>disableStrongDeviceIdentity</key>
@@ -50,5 +58,13 @@
 	<key>bearer</key>
 	<string></string>
     -->
+	<!-- Spoof ProductType/ModelNumber in MobileGestalt (Settings>About "Model") too.
+	     OFF by default: changing the model can break app capability checks. Set true
+	     to enable. phoneProductType defaults to iPhone10,5; phoneModelNumber is only
+	     applied if set (the real iPhone 8 Plus model number varies by SKU). -->
+	<key>spoofProductType</key>
+	<false/>
+	<!-- <key>phoneProductType</key><string>iPhone10,5</string> -->
+	<!-- <key>phoneModelNumber</key><string>MQ8D2</string> -->
 </dict>
 </plist>

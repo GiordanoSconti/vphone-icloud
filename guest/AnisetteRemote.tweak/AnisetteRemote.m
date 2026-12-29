@@ -3266,6 +3266,21 @@ static NSString *ARPhoneGuid(void) {
         v=([g isKindOfClass:[NSString class]]&&[g length])?[g copy]:@"00008015-0015699930F9A02E";
     } return v;
 }
+
+// ProductType spoof: OFF by default (changing the model can affect app capability
+// checks). Enable with config spoofProductType=true; value from phoneProductType
+// (default iPhone10,5). ModelNumber only spoofed if phoneModelNumber is set.
+static BOOL ARSpoofProductType(void) {
+    static BOOL loaded=NO, on=NO;
+    if (!loaded) { id v=ARConfigDict()[@"spoofProductType"]; if (v) on=[v boolValue]; loaded=YES; }
+    return on;
+}
+static NSString *ARPhoneProductType(void) {
+    static NSString *v=nil; if (!v) {
+        id c=ARConfigDict()[@"phoneProductType"];
+        v=([c isKindOfClass:[NSString class]]&&[c length])?[c copy]:@"iPhone10,5";
+    } return v;
+}
 static IMP orig_setHTTPBody = NULL;
 static void hooked_setHTTPBody(id self, SEL _cmd, id body) {
     id newBody = body;
@@ -3796,6 +3811,10 @@ static CFTypeRef ar_MGCopyAnswer(CFStringRef prop) {
                 } else if (strcmp(buf,"UniqueChipID")==0) {
                     id ec=ARFetchPhoneIdentity()[@"ecid"];
                     if ([ec isKindOfClass:[NSString class]] && [ec length]) { long long v=strtoll([ec UTF8String],NULL,16); ar_log(@"MGSPOOF UniqueChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); }
+                } else if (strcmp(buf,"ProductType")==0) {
+                    if (ARSpoofProductType()) { NSString *pt=ARPhoneProductType(); if (pt.length) { ar_log(@"MGSPOOF ProductType -> %@", pt); return (CFTypeRef)CFBridgingRetain([pt copy]); } }
+                } else if (strcmp(buf,"ModelNumber")==0) {
+                    if (ARSpoofProductType()) { id mn=ARConfigDict()[@"phoneModelNumber"]; if ([mn isKindOfClass:[NSString class]] && [mn length]) { ar_log(@"MGSPOOF ModelNumber -> %@", mn); return (CFTypeRef)CFBridgingRetain([mn copy]); } }
                 }
             }
         }
@@ -3812,10 +3831,38 @@ static CFTypeRef ar_MGCopyAnswerWithError(CFStringRef prop, void *a1, void *a2) 
                 else if (strcmp(buf,"UniqueDeviceID")==0) { NSString *g=ARPhoneGuid(); if (g.length) { ar_log(@"MGSPOOF(E) UniqueDeviceID -> %@", g); return (CFTypeRef)CFBridgingRetain([g copy]); } }
                 else if (strcmp(buf,"ChipID")==0) { id ch=ARFetchPhoneIdentity()[@"chip"]; if ([ch isKindOfClass:[NSString class]] && [ch length]) { long long v=strtoll([ch UTF8String],NULL,16); ar_log(@"MGSPOOF(E) ChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); } }
                 else if (strcmp(buf,"UniqueChipID")==0) { id ec=ARFetchPhoneIdentity()[@"ecid"]; if ([ec isKindOfClass:[NSString class]] && [ec length]) { long long v=strtoll([ec UTF8String],NULL,16); ar_log(@"MGSPOOF(E) UniqueChipID -> 0x%llx", v); return (CFTypeRef)CFBridgingRetain(@(v)); } }
+                else if (strcmp(buf,"ProductType")==0) { if (ARSpoofProductType()) { NSString *pt=ARPhoneProductType(); if (pt.length) { ar_log(@"MGSPOOF(E) ProductType -> %@", pt); return (CFTypeRef)CFBridgingRetain([pt copy]); } } }
+                else if (strcmp(buf,"ModelNumber")==0) { if (ARSpoofProductType()) { id mn=ARConfigDict()[@"phoneModelNumber"]; if ([mn isKindOfClass:[NSString class]] && [mn length]) { ar_log(@"MGSPOOF(E) ModelNumber -> %@", mn); return (CFTypeRef)CFBridgingRetain([mn copy]); } } }
             }
         }
     } @catch (__unused NSException *e) {}
     return orig_MGCopyAnswerWithError ? orig_MGCopyAnswerWithError(prop,a1,a2) : NULL;
+}
+// IOKit serial source: the VM serial (vphone-1337) is injected at runtime and
+// read via IORegistryEntry[Create|Search]CFProperty(key="IOPlatformSerialNumber"),
+// NOT via MGCopyAnswer (that hook never fired for SerialNumber) -> this is where
+// AMS/auth actually read the serial. Return the phone serial instead.
+static CFTypeRef (*orig_IORegCreate)(unsigned int, CFStringRef, CFAllocatorRef, uint32_t) = NULL;
+static CFTypeRef ar_IORegCreate(unsigned int entry, CFStringRef key, CFAllocatorRef alloc, uint32_t opts) {
+    if (ARIdSpoofMG() && key) { @try {
+        NSString *k = (__bridge NSString *)key;
+        if ([k isEqualToString:@"IOPlatformSerialNumber"]) {
+            NSString *sn = ARPhoneSerial();
+            if (sn.length) { ar_log(@"IOSPOOF IOPlatformSerialNumber -> %@", sn); return (CFTypeRef)CFBridgingRetain([sn copy]); }
+        }
+    } @catch (__unused NSException *e) {} }
+    return orig_IORegCreate ? orig_IORegCreate(entry, key, alloc, opts) : NULL;
+}
+static CFTypeRef (*orig_IORegSearch)(unsigned int, const char *, CFStringRef, CFAllocatorRef, uint32_t) = NULL;
+static CFTypeRef ar_IORegSearch(unsigned int entry, const char *plane, CFStringRef key, CFAllocatorRef alloc, uint32_t opts) {
+    if (ARIdSpoofMG() && key) { @try {
+        NSString *k = (__bridge NSString *)key;
+        if ([k isEqualToString:@"IOPlatformSerialNumber"]) {
+            NSString *sn = ARPhoneSerial();
+            if (sn.length) { ar_log(@"IOSPOOF(search) IOPlatformSerialNumber -> %@", sn); return (CFTypeRef)CFBridgingRetain([sn copy]); }
+        }
+    } @catch (__unused NSException *e) {} }
+    return orig_IORegSearch ? orig_IORegSearch(entry, plane, key, alloc, opts) : NULL;
 }
 typedef void (*ARMSHookFunction_t)(void *, void *, void **);
 static void ARInstallMGSpoof(void) {
@@ -3882,6 +3929,24 @@ static void ARInstallMGSpoof(void) {
         int rb = rebind_symbols(mgrebs, 2);
         ar_log(@"MGSPOOF fishhook fallback rc=%d", rb);
     }
+    // IOKit serial hook: inline (same MSHook) preferred, fishhook fallback.
+    void *iorc = dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+    void *iors = dlsym(RTLD_DEFAULT, "IORegistryEntrySearchCFProperty");
+    BOOL ioInlined = NO;
+    if (MSHook && iorc) {
+        MSHook(iorc, (void *)ar_IORegCreate, (void **)&orig_IORegCreate);
+        if (iors) MSHook(iors, (void *)ar_IORegSearch, (void **)&orig_IORegSearch);
+        ioInlined = (orig_IORegCreate != NULL);
+    }
+    if (!ioInlined) {
+        struct rebinding iorebs[2] = {
+            {"IORegistryEntryCreateCFProperty", (void *)ar_IORegCreate, (void **)&orig_IORegCreate},
+            {"IORegistryEntrySearchCFProperty", (void *)ar_IORegSearch, (void **)&orig_IORegSearch},
+        };
+        int iorb = rebind_symbols(iorebs, 2);
+        ar_log(@"IOSPOOF fishhook fallback rc=%d", iorb);
+    }
+    ar_log(@"IOSPOOF installed ioInlined=%d iorc=%p iors=%p (serial=%@)", (int)ioInlined, iorc, iors, ARPhoneSerial());
     ar_log(@"MGSPOOF installed inline=%d (serial=%@ chip=%@ ecid=%@)", (int)inlined, ARPhoneSerial(), ARFetchPhoneIdentity()[@"chip"], ARFetchPhoneIdentity()[@"ecid"]);
 }
 static NSString *(*orig_ams_uniqueDeviceId)(id, SEL) = NULL;
@@ -4453,7 +4518,7 @@ static void ARInstallHooks(void) {
     // the App Store UI app, where AKAppleIDAuthenticationController lives).
     if (ARLogBuyProduct() && (ARIsStoreClient() || ARIsAppStoreUI())) { ARDumpAuthClasses(); ARInstallAuthObserve(); }
     if (ARLogBuyProduct() && ARIsStoreClient()) ARInstallBuyBodyObserve();
-    if (ARIsStoreClient() || ARIsAppStoreUI() || ARIsAccountDaemon()) ARInstallMGSpoof();
+    ARInstallMGSpoof();  // ogni processo in cui il tweak e iniettato (guard idSpoofMG/done interna)
     if (ARIsStoreClient() || ARIsAppStoreUI() || ARIsAccountDaemon()) ARInstallAMSDeviceSpoof();
     if (ARIsStoreClient() || ARIsAppStoreUI() || ARIsAccountDaemon()) ARInstallAMSBodyHook();
 
